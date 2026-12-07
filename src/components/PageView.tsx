@@ -10,6 +10,7 @@ import { useWorkspace } from '../context/WorkspaceContext';
 import { COVER_PRESETS, PAGE_ICONS } from '../lib/starterPages';
 import { BLUEPRINT_LIMITS, type PageDoc } from '../types/workspace';
 import { BlockEditor } from './BlockEditor';
+import { AtMenu } from './AtMenu';
 
 interface PageViewProps {
   page: PageDoc;
@@ -26,6 +27,9 @@ function formatDateTime(ms: number): string {
 }
 
 export const PageView: React.FC<PageViewProps> = ({ page }) => {
+  const titleRef = useRef<HTMLInputElement>(null);
+  const titleWrapRef = useRef<HTMLDivElement>(null);
+  const [titleAt, setTitleAt] = useState<{ start: number; query: string } | null>(null);
   const {
     pages,
     setActivePageId,
@@ -272,21 +276,59 @@ export const PageView: React.FC<PageViewProps> = ({ page }) => {
         </div>
 
         {/* Editable Page Title */}
-        <input
-          type="text"
-          value={page.title}
-          maxLength={BLUEPRINT_LIMITS.TITLE_MAX}
-          placeholder="Untitled"
-          aria-label="Page title"
-          onChange={(e) => updatePageContent(page.id, { title: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              focusFirstBlockRef.current?.();
-            }
-          }}
-          className="w-full bg-transparent text-3xl sm:text-4xl font-bold tracking-tight text-stone-900 dark:text-stone-100 placeholder:text-stone-300 dark:placeholder:text-stone-600 focus:outline-none mb-2"
-        />
+        <div
+          ref={titleWrapRef}
+          className="relative mb-2"
+        >
+          <input
+            ref={titleRef}
+            type="text"
+            value={page.title}
+            maxLength={BLUEPRINT_LIMITS.TITLE_MAX}
+            placeholder="Untitled"
+            aria-label="Page title"
+            onChange={(e) => {
+              const val = e.target.value;
+              updatePageContent(page.id, { title: val });
+              const caret = e.target.selectionStart ?? val.length;
+              const m = /(^|\s)@([^\s@]{0,20})$/.exec(val.slice(0, caret));
+              setTitleAt(m ? { start: caret - m[2].length - 1, query: m[2] } : null);
+            }}
+            onBlur={(e) => {
+              // Keep the menu open while focus moves into its date picker
+              if (!titleWrapRef.current?.contains(e.relatedTarget as Node | null)) setTitleAt(null);
+            }}
+            onKeyDown={(e) => {
+              if (titleAt && ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'Escape'].includes(e.key)) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                focusFirstBlockRef.current?.();
+              }
+            }}
+            className="w-full bg-transparent text-3xl sm:text-4xl font-bold tracking-tight text-stone-900 dark:text-stone-100 placeholder:text-stone-300 dark:placeholder:text-stone-600 focus:outline-none"
+          />
+          {titleAt && (
+            <AtMenu
+              query={titleAt.query}
+              onClose={() => setTitleAt(null)}
+              onSelect={(text) => {
+                const st = titleAt;
+                setTitleAt(null);
+                const end = st.start + 1 + st.query.length;
+                const next = `${page.title.slice(0, st.start)}${text}${page.title.slice(end)}`.slice(
+                  0,
+                  BLUEPRINT_LIMITS.TITLE_MAX
+                );
+                updatePageContent(page.id, { title: next });
+                const caret = Math.min(st.start + text.length, next.length);
+                requestAnimationFrame(() => {
+                  titleRef.current?.focus();
+                  titleRef.current?.setSelectionRange(caret, caret);
+                });
+              }}
+            />
+          )}
+        </div>
 
         {/* Default Created + Edited Dates & Quiet Unboxed Metadata */}
         <div
