@@ -28,6 +28,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { ConfirmDialog } from './ConfirmDialog';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { exportFolderAsZip } from '../lib/folderZipIO';
 import { type FolderDoc, type PageDoc } from '../types/workspace';
@@ -97,6 +98,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
 
   const [showTrash, setShowTrash] = useState(false);
+  const [trashSelectMode, setTrashSelectMode] = useState(false);
+  const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(() => new Set());
+  const [confirm, setConfirm] = useState<
+    | { kind: 'trash'; pageId: string; title: string }
+    | { kind: 'purge'; ids: string[]; title: string }
+    | { kind: 'folder'; folderId: string; title: string }
+    | null
+  >(null);
 
   const renameInputRef = useRef<HTMLInputElement>(null);
   const renameFolderInputRef = useRef<HTMLInputElement>(null);
@@ -180,6 +189,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
 
   const trashedPages = useMemo(() => pages.filter((p) => p.isTrashed), [pages]);
+
+  // Drop selections for pages that left the trash (restored/deleted elsewhere)
+  useEffect(() => {
+    setSelectedTrashIds((prev) => {
+      const valid = new Set(trashedPages.map((p) => p.id));
+      const next = new Set([...prev].filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+    if (trashedPages.length === 0) setTrashSelectMode(false);
+  }, [trashedPages]);
+
+  const toggleTrashSelected = (id: string) =>
+    setSelectedTrashIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const exitTrashSelect = () => {
+    setTrashSelectMode(false);
+    setSelectedTrashIds(new Set());
+  };
+
+  const restoreSelected = async () => {
+    const ids = [...selectedTrashIds];
+    await Promise.all(ids.map((id) => restorePage(id)));
+    exitTrashSelect();
+  };
 
   const favoritePages = useMemo(
     () => activePages.filter((p) => p.isFavorite),
@@ -500,7 +538,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    void trashPage(page.id);
+                    setConfirm({ kind: 'trash', pageId: page.id, title: page.title || 'Untitled' });
                     setMenuPageId(null);
                   }}
                   className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
@@ -920,7 +958,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             type="button"
                             onClick={() => {
                               setMenuFolderId(null);
-                              void deleteFolder(folder.id);
+                              setConfirm({ kind: 'folder', folderId: folder.id, title: folder.name });
                             }}
                             className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
                           >
@@ -1021,36 +1059,128 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {trashedPages.length === 0 ? (
                 <div className="px-2 py-2 text-xs text-stone-400">Trash is empty</div>
               ) : (
-                trashedPages.map((tp) => (
-                  <div
-                    key={tp.id}
-                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-white/70 dark:bg-[#191919]/60 border border-stone-200/70 dark:border-stone-800 text-xs"
-                  >
-                    <span className="truncate text-stone-700 dark:text-stone-300">
-                      {tp.icon || '📄'} {tp.title || 'Untitled'}
-                    </span>
-                    <div className="flex items-center gap-1 shrink-0">
+                <>
+                  <div className="flex items-center justify-between gap-1 px-1 pb-0.5 text-xs">
+                    {trashSelectMode ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedTrashIds(
+                              selectedTrashIds.size === trashedPages.length
+                                ? new Set()
+                                : new Set(trashedPages.map((p) => p.id))
+                            )
+                          }
+                          className="px-1.5 py-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800 cursor-pointer"
+                        >
+                          {selectedTrashIds.size === trashedPages.length ? 'Clear' : 'Select all'}
+                        </button>
+                        <span className="text-stone-400 tabular-nums">{selectedTrashIds.size} selected</span>
+                        <button
+                          type="button"
+                          onClick={exitTrashSelect}
+                          className="px-1.5 py-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800 cursor-pointer"
+                        >
+                          Done
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        title="Restore"
-                        aria-label="Restore page"
-                        onClick={() => void restorePage(tp.id)}
-                        className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-600 dark:text-stone-300"
+                        onClick={() => setTrashSelectMode(true)}
+                        className="ml-auto px-1.5 py-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800 cursor-pointer"
+                      >
+                        Select
+                      </button>
+                    )}
+                  </div>
+
+                  {trashSelectMode && selectedTrashIds.size > 0 && (
+                    <div className="flex gap-1 px-1 pb-1">
+                      <button
+                        type="button"
+                        onClick={() => void restoreSelected()}
+                        className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs bg-stone-200/70 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:bg-stone-300/70 dark:hover:bg-stone-700 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
+                        Restore ({selectedTrashIds.size})
                       </button>
                       <button
                         type="button"
-                        title="Delete permanently"
-                        aria-label="Delete permanently"
-                        onClick={() => void deletePagePermanently(tp.id)}
-                        className="p-1 rounded hover:bg-red-100 dark:hover:bg-red-950/60 text-red-600 dark:text-red-400"
+                        onClick={() =>
+                          setConfirm({
+                            kind: 'purge',
+                            ids: [...selectedTrashIds],
+                            title:
+                              selectedTrashIds.size === 1
+                                ? trashedPages.find((p) => selectedTrashIds.has(p.id))?.title || 'Untitled'
+                                : `${selectedTrashIds.size} notes`,
+                          })
+                        }
+                        className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 hover:bg-red-200 dark:hover:bg-red-950 cursor-pointer"
                       >
-                        <X className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete ({selectedTrashIds.size})
                       </button>
                     </div>
-                  </div>
-                ))
+                  )}
+
+                  {trashedPages.map((tp) => {
+                    const selected = selectedTrashIds.has(tp.id);
+                    return (
+                      <div
+                        key={tp.id}
+                        onClick={trashSelectMode ? () => toggleTrashSelected(tp.id) : undefined}
+                        className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-xs ${
+                          trashSelectMode ? 'cursor-pointer' : ''
+                        } ${
+                          selected
+                            ? 'bg-stone-200/80 dark:bg-stone-800 border-stone-400 dark:border-stone-600'
+                            : 'bg-white/70 dark:bg-[#191919]/60 border-stone-200/70 dark:border-stone-800'
+                        }`}
+                      >
+                        {trashSelectMode && (
+                          <input
+                            type="checkbox"
+                            checked={selected}
+                            onChange={() => toggleTrashSelected(tp.id)}
+                            onClick={(e) => e.stopPropagation()}
+                            aria-label={`Select ${tp.title || 'Untitled'}`}
+                            className="w-4 h-4 shrink-0 accent-stone-700 cursor-pointer"
+                          />
+                        )}
+                        <span className="truncate flex-1 text-stone-700 dark:text-stone-300">
+                          {tp.icon || '📄'} {tp.title || 'Untitled'}
+                        </span>
+                        {!trashSelectMode && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              title="Restore"
+                              aria-label="Restore page"
+                              onClick={() => void restorePage(tp.id)}
+                              className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-600 dark:text-stone-300"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Delete permanently"
+                              aria-label="Delete permanently"
+                              onClick={() =>
+                                setConfirm({ kind: 'purge', ids: [tp.id], title: tp.title || 'Untitled' })
+                              }
+                              className="p-1 rounded hover:bg-red-100 dark:hover:bg-red-950/60 text-red-600 dark:text-red-400"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
               )}
             </div>
           )}
@@ -1116,6 +1246,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
           />
           <div className="relative z-10 h-full">{sidebarContent}</div>
         </div>
+      )}
+
+      {confirm && (
+        <ConfirmDialog
+          title={
+            confirm.kind === 'trash'
+              ? 'Move to Trash?'
+              : confirm.kind === 'folder'
+                ? 'Delete folder?'
+                : 'Delete permanently?'
+          }
+          message={
+            confirm.kind === 'trash' ? (
+              <>"{confirm.title}" will be moved to Trash. You can restore it from there.</>
+            ) : confirm.kind === 'folder' ? (
+              <>The folder "{confirm.title}" will be deleted. Notes inside it are kept and moved out of the folder.</>
+            ) : (
+              <>"{confirm.title}" will be deleted forever. This cannot be undone.</>
+            )
+          }
+          confirmLabel={confirm.kind === 'trash' ? 'Move to Trash' : 'Delete'}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => {
+            const c = confirm;
+            setConfirm(null);
+            if (c.kind === 'trash') void trashPage(c.pageId);
+            else if (c.kind === 'folder') void deleteFolder(c.folderId);
+            else {
+              void Promise.all(c.ids.map((id) => deletePagePermanently(id)));
+              exitTrashSelect();
+            }
+          }}
+        />
       )}
     </>
   );

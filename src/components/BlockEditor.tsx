@@ -46,6 +46,8 @@ import {
 } from '../types/workspace';
 import { AttachmentBlock } from './AttachmentBlock';
 import { SLASH_OPTIONS, SlashMenu } from './SlashMenu';
+import { ConfirmDialog } from './ConfirmDialog';
+import { AtMenu, type AtInsertion } from './AtMenu';
 
 interface BlockEditorProps {
   pageId: string;
@@ -101,11 +103,13 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
   const [slashBlockId, setSlashBlockId] = useState<string | null>(null);
   const [slashQuery, setSlashQuery] = useState('');
+  const [atState, setAtState] = useState<{ blockId: string; start: number; query: string } | null>(null);
   const [menuBlockId, setMenuBlockId] = useState<string | null>(null);
   const [calloutPickerBlockId, setCalloutPickerBlockId] = useState<string | null>(null);
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
   const [draggedBlockId, setDraggedBlockId] = useState<string | null>(null);
   const [dragOverBlockId, setDragOverBlockId] = useState<string | null>(null);
+  const [deleteBlockIndex, setDeleteBlockIndex] = useState<number | null>(null);
   const [reminderBlockId, setReminderBlockId] = useState<string | null>(null);
   const [reminderDateTime, setReminderDateTime] = useState('');
   const [reminderLabel, setReminderLabel] = useState('');
@@ -120,6 +124,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     undoStackRef.current = [];
     redoStackRef.current = [];
     setSlashBlockId(null);
+    setAtState(null);
     setMenuBlockId(null);
     setCalloutPickerBlockId(null);
     setReminderBlockId(null);
@@ -260,6 +265,30 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     commitBlocks(next);
   };
 
+  const insertAtText = (blockId: string, text: string) => {
+    const st = atState;
+    const block = blocks.find((b) => b.id === blockId);
+    setAtState(null);
+    if (!st || !block) return;
+    const end = st.start + 1 + st.query.length;
+    const content = `${block.content.slice(0, st.start)}${text}${block.content.slice(end)}`;
+    updateBlock(blockId, { content });
+    pendingFocusRef.current = { id: blockId, caret: st.start + text.length };
+  };
+
+  const requestDeleteBlock = (index: number) => {
+    const target = blocks[index];
+    if (!target) return;
+    const hasContent =
+      target.content.trim().length > 0 ||
+      !!target.attachmentId ||
+      !['paragraph', 'h1', 'h2', 'h3', 'bullet', 'numbered', 'todo', 'quote', 'toggle', 'callout', 'code'].includes(
+        target.type
+      );
+    if (hasContent) setDeleteBlockIndex(index);
+    else deleteBlockAt(index);
+  };
+
   const moveBlock = (fromIndex: number, toIndex: number) => {
     if (toIndex < 0 || toIndex >= blocks.length || fromIndex === toIndex) return;
     const next = [...blocks];
@@ -345,6 +374,17 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
 
   const handleContentChange = (block: BlockItem, index: number, rawVal: string) => {
     const val = rawVal.slice(0, BLUEPRINT_LIMITS.BLOCK_CONTENT_MAX);
+
+    // "@" mention menu: date/time shortcuts (start of block or after whitespace)
+    if (block.type !== 'code') {
+      const caret = inputRefs.current.get(block.id)?.selectionStart ?? val.length;
+      const m = /(^|\s)@([^\s@]{0,20})$/.exec(val.slice(0, caret));
+      if (m) {
+        setAtState({ blockId: block.id, start: caret - m[2].length - 1, query: m[2] });
+      } else if (atState?.blockId === block.id) {
+        setAtState(null);
+      }
+    }
 
     if (val.startsWith('/') && block.type !== 'code') {
       setSlashBlockId(block.id);
@@ -449,6 +489,9 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     const selEnd = el.selectionEnd ?? 0;
 
     if (slashBlockId === block.id && ['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(e.key)) {
+      return;
+    }
+    if (atState?.blockId === block.id && ['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) {
       return;
     }
 
@@ -809,7 +852,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                   type="button"
                   onClick={() => {
                     setMenuBlockId(null);
-                    deleteBlockAt(index);
+                    requestDeleteBlock(index);
                   }}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
                 >
@@ -865,7 +908,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => deleteBlockAt(index)}
+                        onClick={() => requestDeleteBlock(index)}
                         aria-label="Remove subpage link"
                         className="w-7 h-7 flex items-center justify-center rounded text-stone-400 hover:text-red-600 hover:bg-stone-200/60 dark:hover:bg-stone-800"
                       >
@@ -881,7 +924,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                   block={block}
                   kind={block.type}
                   onUpdate={(patch) => updateBlock(block.id, patch)}
-                  onDelete={() => deleteBlockAt(index)}
+                  onDelete={() => requestDeleteBlock(index)}
                 />
               ) : block.type === 'bookmark' ? (
                 <div className="my-2 rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-[#222221] p-3.5 space-y-2">
@@ -911,7 +954,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => deleteBlockAt(index)}
+                      onClick={() => requestDeleteBlock(index)}
                       aria-label="Delete bookmark"
                       className="p-1.5 rounded-md text-stone-400 hover:text-red-600"
                     >
@@ -1017,7 +1060,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => deleteBlockAt(index)}
+                          onClick={() => requestDeleteBlock(index)}
                           className="ml-auto px-2 py-1 rounded text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
                         >
                           Delete table
@@ -1034,7 +1077,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => deleteBlockAt(index)}
+                      onClick={() => requestDeleteBlock(index)}
                       aria-label="Remove table of contents"
                       className="text-stone-400 hover:text-red-600 p-1"
                     >
@@ -1324,6 +1367,15 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                 </button>
               )}
 
+              {/* @ Mention Menu (date / time) */}
+              {atState?.blockId === block.id && (
+                <AtMenu
+                  query={atState.query}
+                  onSelect={(text: AtInsertion) => insertAtText(block.id, text)}
+                  onClose={() => setAtState(null)}
+                />
+              )}
+
               {/* Slash Command Menu */}
               {slashBlockId === block.id && (
                 <SlashMenu
@@ -1569,7 +1621,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             type="button"
             onMouseDown={(e) => {
               e.preventDefault();
-              deleteBlockAt(focusedBlockIndex);
+              requestDeleteBlock(focusedBlockIndex);
             }}
             aria-label="Delete block"
             className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-red-600 dark:text-red-400 shrink-0"
@@ -1577,6 +1629,24 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {deleteBlockIndex !== null && blocks[deleteBlockIndex] && (
+        <ConfirmDialog
+          title="Delete this block?"
+          message={
+            blocks[deleteBlockIndex].attachmentId
+              ? 'The block and its attached file will be removed.'
+              : 'The block and its content will be removed. You can undo with Ctrl+Z.'
+          }
+          confirmLabel="Delete"
+          onCancel={() => setDeleteBlockIndex(null)}
+          onConfirm={() => {
+            const i = deleteBlockIndex;
+            setDeleteBlockIndex(null);
+            deleteBlockAt(i);
+          }}
+        />
       )}
 
       {/* Block Reminder Modal */}
