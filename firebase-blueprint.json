@@ -1,0 +1,388 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile and workspace preferences stored per authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address (PII, strictly owner-only).",
+          "minLength": 0,
+          "maxLength": 254
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Profile avatar URL.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark", "system"],
+          "description": "Preferred UI color theme.",
+          "maxLength": 16
+        },
+        "defaultFont": {
+          "type": "string",
+          "enum": ["sans", "serif", "mono"],
+          "description": "Default document font style.",
+          "maxLength": 16
+        },
+        "seededStarter": {
+          "type": "boolean",
+          "description": "Whether initial starter pages have been created once for this workspace."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "theme",
+        "defaultFont",
+        "seededStarter",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Folder": {
+      "title": "Folder",
+      "description": "A workspace folder that groups pages and their nested subpages.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique folder ID matching Firestore path folderId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the folder owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Folder display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "icon": {
+          "type": "string",
+          "description": "Folder icon emoji.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "order": {
+          "type": "number",
+          "description": "Sort order index among folders."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when folder was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when folder was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "icon",
+        "order",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Page": {
+      "title": "Page",
+      "description": "A Notion-like hierarchical document page containing ordered blocks.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique document ID matching the Firestore path pageId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the page owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "parentId": {
+          "type": "string",
+          "description": "Optional parent page ID for nested hierarchy, or empty string for root pages.",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "folderId": {
+          "type": "string",
+          "description": "Optional folder ID grouping this page, or empty string for unfiled pages.",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Page title.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "icon": {
+          "type": "string",
+          "description": "Page icon character or emoji.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "cover": {
+          "type": "string",
+          "description": "Cover banner image URL or preset identifier.",
+          "minLength": 0,
+          "maxLength": 512
+        },
+        "fontStyle": {
+          "type": "string",
+          "enum": ["sans", "serif", "mono"],
+          "description": "Document typography style.",
+          "maxLength": 16
+        },
+        "fullWidth": {
+          "type": "boolean",
+          "description": "Whether the editor canvas spans full width."
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Whether the page is pinned to Favorites."
+        },
+        "isTrashed": {
+          "type": "boolean",
+          "description": "Whether the page is currently in Trash."
+        },
+        "order": {
+          "type": "number",
+          "description": "Sort order index among sibling pages."
+        },
+        "blocks": {
+          "type": "array",
+          "description": "Ordered list of content blocks in the page (capped at 250 blocks)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when page was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when page was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "parentId",
+        "title",
+        "icon",
+        "cover",
+        "fontStyle",
+        "fullWidth",
+        "isFavorite",
+        "isTrashed",
+        "order",
+        "blocks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Attachment": {
+      "title": "Attachment",
+      "description": "Metadata for an uploaded image, audio file, or PDF stored in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique attachment ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pageId": {
+          "type": "string",
+          "description": "Parent page ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["image", "audio", "pdf"],
+          "description": "Attachment media category.",
+          "maxLength": 16
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original file name.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the attachment.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "size": {
+          "type": "number",
+          "description": "Original byte size."
+        },
+        "chunkCount": {
+          "type": "number",
+          "description": "Number of base64 data chunks."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when attachment was created."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "pageId",
+        "kind",
+        "fileName",
+        "mimeType",
+        "size",
+        "chunkCount",
+        "createdAt"
+      ]
+    },
+    "AttachmentChunk": {
+      "title": "AttachmentChunk",
+      "description": "Base64 data chunk for an attachment stored under Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Chunk document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "attachmentId": {
+          "type": "string",
+          "description": "Parent attachment ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "number",
+          "description": "Zero-based chunk order index."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64 chunk slice.",
+          "minLength": 1,
+          "maxLength": 650000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when chunk was created."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "attachmentId",
+        "index",
+        "data",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-only user profile and workspace preferences."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": {
+        "$ref": "#/entities/Folder"
+      },
+      "description": "Owner-only folders grouping pages and nested subpages."
+    },
+    "/users/{userId}/pages/{pageId}": {
+      "schema": {
+        "$ref": "#/entities/Page"
+      },
+      "description": "Owner-only hierarchical pages and block contents for offline/online cloud sync."
+    },
+    "/users/{userId}/attachments/{attachmentId}": {
+      "schema": {
+        "$ref": "#/entities/Attachment"
+      },
+      "description": "Owner-only media attachment metadata (images, audio, PDFs)."
+    },
+    "/users/{userId}/attachments/{attachmentId}/chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/AttachmentChunk"
+      },
+      "description": "Owner-only chunked binary payloads for offline-capable Firebase media storage."
+    }
+  }
+}

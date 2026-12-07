@@ -1,0 +1,352 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // --- UserProfile Validation Blueprint ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'email', 'photoURL',
+        'theme', 'defaultFont', 'seededStarter', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'email', 'photoURL',
+        'theme', 'defaultFont', 'seededStarter', 'createdAt', 'updatedAt'
+      ])
+      && data.uid is string
+      && data.uid == userId
+      && isValidId(data.uid)
+      && data.displayName is string && data.displayName.size() <= 120
+      && data.email is string && data.email.size() <= 254
+      && data.photoURL is string && data.photoURL.size() <= 1024
+      && data.theme is string && data.theme in ['light', 'dark', 'system']
+      && data.defaultFont is string && data.defaultFont in ['sans', 'serif', 'mono']
+      && data.seededStarter is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Folder Validation Blueprint ---
+    function isValidFolder(data, userId, folderId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'name', 'icon', 'order', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'ownerId', 'name', 'icon', 'order', 'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == folderId && isValidId(data.id)
+      && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.icon is string && data.icon.size() <= 32
+      && data.order is number
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Block Item Validation Blueprint (Total Array Guarding) ---
+    function isValidTableRow(r) {
+      return r is map
+        && r.keys().hasAll(['cells'])
+        && r.keys().hasOnly(['cells'])
+        && r.cells is list
+        && r.cells.size() <= 12
+        && (r.cells.size() == 0 || (r.cells[0] is string && r.cells[0].size() <= 1000));
+    }
+
+    function isValidBlockItem(b) {
+      return b is map
+        && b.keys().hasAll([
+          'id', 'type', 'content', 'checked', 'indent',
+          'language', 'calloutIcon', 'color', 'isOpen', 'details'
+        ])
+        && b.keys().hasOnly([
+          'id', 'type', 'content', 'checked', 'indent',
+          'language', 'calloutIcon', 'color', 'isOpen', 'details',
+          'attachmentId', 'fileName', 'mimeType', 'fileSize',
+          'refPageId', 'url', 'tableRows',
+          'reminderAt', 'reminderFired', 'reminderLabel'
+        ])
+        && b.id is string && b.id.size() >= 1 && b.id.size() <= 64
+        && b.type is string && b.type in [
+          'paragraph', 'h1', 'h2', 'h3', 'bullet', 'numbered',
+          'todo', 'toggle', 'quote', 'callout', 'code', 'divider',
+          'page', 'image', 'audio', 'pdf', 'bookmark', 'table', 'toc'
+        ]
+        && b.content is string && b.content.size() <= 10000
+        && b.checked is bool
+        && b.indent is number && b.indent >= 0 && b.indent <= 4
+        && b.language is string && b.language.size() <= 32
+        && b.calloutIcon is string && b.calloutIcon.size() <= 16
+        && b.color is string && b.color.size() <= 24
+        && b.isOpen is bool
+        && b.details is string && b.details.size() <= 5000
+        && (!('attachmentId' in b) || (b.attachmentId is string && b.attachmentId.size() <= 128))
+        && (!('fileName' in b) || (b.fileName is string && b.fileName.size() <= 255))
+        && (!('mimeType' in b) || (b.mimeType is string && b.mimeType.size() <= 128))
+        && (!('fileSize' in b) || (b.fileSize is number && b.fileSize >= 0 && b.fileSize <= 10485760))
+        && (!('refPageId' in b) || (b.refPageId is string && b.refPageId.size() <= 128))
+        && (!('url' in b) || (b.url is string && b.url.size() <= 2048))
+        && (!('tableRows' in b) || (
+          b.tableRows is list
+          && b.tableRows.size() <= 30
+          && (b.tableRows.size() == 0 || isValidTableRow(b.tableRows[0]))
+        ))
+        && (!('reminderAt' in b) || (b.reminderAt is number && b.reminderAt >= 0))
+        && (!('reminderFired' in b) || b.reminderFired is bool)
+        && (!('reminderLabel' in b) || (b.reminderLabel is string && b.reminderLabel.size() <= 200));
+    }
+
+    // --- Page Validation Blueprint ---
+    function isValidPage(data, userId, pageId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'parentId', 'title', 'icon', 'cover',
+        'fontStyle', 'fullWidth', 'isFavorite', 'isTrashed',
+        'order', 'blocks', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'ownerId', 'parentId', 'folderId', 'title', 'icon', 'cover',
+        'fontStyle', 'fullWidth', 'isFavorite', 'isTrashed',
+        'order', 'blocks', 'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == pageId && isValidId(data.id)
+      && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+      && data.parentId is string && data.parentId.size() <= 128 && data.parentId.matches('^[a-zA-Z0-9_\\-]*$')
+      && (!('folderId' in data) || (data.folderId is string && data.folderId.size() <= 128 && data.folderId.matches('^[a-zA-Z0-9_\\-]*$')))
+      && data.title is string && data.title.size() <= 300
+      && data.icon is string && data.icon.size() <= 32
+      && data.cover is string && data.cover.size() <= 512
+      && data.fontStyle is string && data.fontStyle in ['sans', 'serif', 'mono']
+      && data.fullWidth is bool
+      && data.isFavorite is bool
+      && data.isTrashed is bool
+      && data.order is number
+      && data.blocks is list && data.blocks.size() <= 250
+      && (data.blocks.size() == 0 || isValidBlockItem(data.blocks[0]))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Attachment Validation Blueprint ---
+    function isValidAttachment(data, userId, attachmentId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'pageId', 'kind', 'fileName', 'mimeType', 'size', 'chunkCount', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'ownerId', 'pageId', 'kind', 'fileName', 'mimeType', 'size', 'chunkCount', 'createdAt'
+      ])
+      && data.id is string && data.id == attachmentId && isValidId(data.id)
+      && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+      && data.pageId is string && isValidId(data.pageId)
+      && data.kind is string && data.kind in ['image', 'audio', 'pdf']
+      && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+      && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128
+      && data.size is number && data.size >= 0 && data.size <= 10485760
+      && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 20
+      && data.createdAt is timestamp;
+    }
+
+    function isValidAttachmentChunk(data, userId, attachmentId, chunkId) {
+      return data.keys().hasAll(['id', 'ownerId', 'attachmentId', 'index', 'data', 'createdAt'])
+      && data.keys().hasOnly(['id', 'ownerId', 'attachmentId', 'index', 'data', 'createdAt'])
+      && data.id is string && data.id == chunkId && isValidId(data.id)
+      && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+      && data.attachmentId is string && data.attachmentId == attachmentId && isValidId(data.attachmentId)
+      && data.index is number && data.index >= 0 && data.index <= 19
+      && data.data is string && data.data.size() >= 1 && data.data.size() <= 650000
+      && data.createdAt is timestamp;
+    }
+
+    // --- User Profile Rules (PII Strictly Owner-Only) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultFont', 'displayName', 'photoURL', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['seededStarter', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'defaultFont', 'displayName', 'email', 'photoURL', 'seededStarter', 'updatedAt'])
+        );
+
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId);
+
+      // --- Folders Subcollection ---
+      match /folders/{folderId} {
+        allow get: if isValidId(userId)
+          && isValidId(folderId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(folderId)
+          && isVerifiedOwner(userId)
+          && isValidFolder(incoming(), userId, folderId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(folderId)
+          && isVerifiedOwner(userId)
+          && isValidFolder(incoming(), userId, folderId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'icon', 'order', 'updatedAt']);
+
+        allow delete: if isValidId(userId)
+          && isValidId(folderId)
+          && isVerifiedOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // --- Hierarchical Pages Subcollection ---
+      match /pages/{pageId} {
+        allow get: if isValidId(userId)
+          && isValidId(pageId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(pageId)
+          && isVerifiedOwner(userId)
+          && isValidPage(incoming(), userId, pageId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(pageId)
+          && isVerifiedOwner(userId)
+          && isValidPage(incoming(), userId, pageId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Content & Title Edit
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'blocks', 'updatedAt'])
+            // Action 2: Appearance Customization
+            || incoming().diff(existing()).affectedKeys().hasOnly(['icon', 'cover', 'fontStyle', 'fullWidth', 'updatedAt'])
+            // Action 3: Hierarchy, Folder, Ordering & Favorites
+            || incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'folderId', 'order', 'isFavorite', 'updatedAt'])
+            // Action 4: Trash / Restore
+            || incoming().diff(existing()).affectedKeys().hasOnly(['isTrashed', 'updatedAt'])
+            // Action 5: Combined Page Update
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'blocks', 'icon', 'cover', 'fontStyle', 'fullWidth',
+              'parentId', 'folderId', 'order', 'isFavorite', 'isTrashed', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(userId)
+          && isValidId(pageId)
+          && isVerifiedOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // --- Attachments Subcollection (Firebase-only offline-synced media storage) ---
+      match /attachments/{attachmentId} {
+        allow get: if isValidId(userId)
+          && isValidId(attachmentId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(attachmentId)
+          && isVerifiedOwner(userId)
+          && isValidAttachment(incoming(), userId, attachmentId)
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId)
+          && isValidId(attachmentId)
+          && isVerifiedOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(userId)
+            && isValidId(attachmentId)
+            && isValidId(chunkId)
+            && isOwner(userId)
+            && existing().ownerId == request.auth.uid
+            && exists(/databases/$(database)/documents/users/$(userId)/attachments/$(attachmentId));
+
+          allow list: if isOwner(userId)
+            && existing().ownerId == request.auth.uid
+            && exists(/databases/$(database)/documents/users/$(userId)/attachments/$(attachmentId));
+
+          allow create: if isValidId(userId)
+            && isValidId(attachmentId)
+            && isValidId(chunkId)
+            && isVerifiedOwner(userId)
+            && isValidAttachmentChunk(incoming(), userId, attachmentId, chunkId)
+            && incoming().createdAt == request.time
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/attachments/$(attachmentId));
+
+          allow update: if false;
+
+          allow delete: if isValidId(userId)
+            && isValidId(attachmentId)
+            && isValidId(chunkId)
+            && isVerifiedOwner(userId)
+            && existing().ownerId == request.auth.uid;
+        }
+      }
+    }
+  }
+}
