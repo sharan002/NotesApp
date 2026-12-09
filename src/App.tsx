@@ -1,171 +1,136 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BellRing, Cloud, UploadCloud, X } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { ImportNotesModal } from './components/ImportNotesModal';
+import { ImportNotesModal, useImporter } from './components/ImportNotesModal';
 import { MobileBottomBar } from './components/MobileBottomBar';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { EmptyWorkspaceState, PageView } from './components/PageView';
-import { RemindersModal } from './components/RemindersModal';
+import { RemindersModal } from './components/Reminders';
 import { SearchModal } from './components/SearchModal';
+import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
+import { Toaster } from './components/Toaster';
 import { TopBar } from './components/TopBar';
+import { TrashModal } from './components/TrashModal';
+import type { PageEditorHandle } from './components/editor/PageEditor';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
-import { type BlockItem } from './types/workspace';
+import { describeError, toast } from './lib/toast';
+
+const TABS_KEY = 'folio.openTabs';
+const GUEST_BANNER_KEY = 'folio_guest_banner_dismissed_v1';
+
+function readTabs(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TABS_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string').slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
 
 const WorkspaceShell: React.FC = () => {
   const {
     authReady,
     user,
-    isCloudMode,
     pages,
     pagesLoading,
     activePage,
+    activePageId,
     hasLocalDraftsToImport,
     importLocalDraftsToCloud,
     dismissLocalDraftsImport,
     signInWithGoogle,
     dueReminderBanner,
     dismissDueReminderBanner,
-    snoozeBlockReminder,
+    snoozeReminder,
     createPage,
-    updatePageContent,
     setActivePageId,
-    activePageId,
   } = useWorkspace();
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [importOpen, setImportOpen] = useState(false);
-  const [importFolderId, setImportFolderId] = useState('');
+  const [importFolderId, setImportFolderId] = useState<string | null>(null);
   const [remindersOpen, setRemindersOpen] = useState(false);
-  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [typing, setTyping] = useState(false);
+  const [guestBannerHidden, setGuestBannerHidden] = useState(() => localStorage.getItem(GUEST_BANNER_KEY) === '1');
+  const editorHandle = useRef<PageEditorHandle | null>(null);
+  const runImport = useImporter();
 
-  // ---- Multi-note Tab Bar & Scroll Preservation ----
-  const [openTabIds, setOpenTabIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem('folio.openTabs');
-      return saved ? (JSON.parse(saved) as string[]) : [];
-    } catch {
-      return [];
-    }
-  });
-  const scrollPositionsRef = useRef<Record<string, number>>({});
-  const prevActivePageIdRef = useRef<string | null>(null);
+  const saveNow = useCallback(() => editorHandle.current?.saveNow(), []);
 
-  // Keep openTabIds synced with activePageId & non-trashed pages
+  // ---- Tabs (desktop) -------------------------------------------------------
+  const [openTabIds, setOpenTabIds] = useState<string[]>(readTabs);
   useEffect(() => {
     if (!activePageId) return;
-    setOpenTabIds((prev) => (prev.includes(activePageId) ? prev : [...prev, activePageId]));
+    setOpenTabIds((prev) => (prev.includes(activePageId) ? prev : [...prev, activePageId].slice(-12)));
   }, [activePageId]);
-
   useEffect(() => {
     try {
-      localStorage.setItem('folio.openTabs', JSON.stringify(openTabIds));
+      localStorage.setItem(TABS_KEY, JSON.stringify(openTabIds));
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }, [openTabIds]);
-
   const openTabs = useMemo(() => {
-    const pageMap = new Map(pages.filter((p) => !p.isTrashed).map((p) => [p.id, p]));
-    return openTabIds.map((id) => pageMap.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const map = new Map(pages.filter((p) => !p.isTrashed).map((p) => [p.id, p]));
+    return openTabIds.map((id) => map.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
   }, [openTabIds, pages]);
-
-  const saveCurrentScroll = useCallback(() => {
-    const currentId = prevActivePageIdRef.current;
-    if (!currentId) return;
-    const el = document.querySelector<HTMLElement>('[data-page-scroll="true"]');
-    if (el) {
-      scrollPositionsRef.current[currentId] = el.scrollTop;
-    }
-  }, []);
-
-  useLayoutEffect(() => {
-    if (prevActivePageIdRef.current && prevActivePageIdRef.current !== activePageId) {
-      // Scroll was saved before switch; restore new page's scroll
-      const el = document.querySelector<HTMLElement>('[data-page-scroll="true"]');
-      if (el && activePageId) {
-        el.scrollTop = scrollPositionsRef.current[activePageId] ?? 0;
-      }
-    }
-    prevActivePageIdRef.current = activePageId;
-  }, [activePageId]);
-
-  const handleSelectTab = useCallback(
-    (pageId: string) => {
-      if (pageId === activePageId) return;
-      saveCurrentScroll();
-      setActivePageId(pageId);
-    },
-    [activePageId, saveCurrentScroll, setActivePageId]
-  );
-
-  const handleCloseTab = useCallback(
+  const closeTab = useCallback(
     (pageId: string) => {
       setOpenTabIds((prev) => {
         const idx = prev.indexOf(pageId);
         const next = prev.filter((id) => id !== pageId);
-        if (pageId === activePageId) {
-          const fallbackId = next[Math.min(idx, next.length - 1)] ?? null;
-          saveCurrentScroll();
-          setActivePageId(fallbackId);
-        }
+        if (pageId === activePageId) setActivePageId(next[Math.min(idx, next.length - 1)] ?? null);
         return next;
       });
     },
-    [activePageId, saveCurrentScroll, setActivePageId]
+    [activePageId, setActivePageId]
   );
 
-  const handleNewTab = useCallback(async () => {
-    saveCurrentScroll();
-    await createPage({ title: 'Untitled' });
-  }, [createPage, saveCurrentScroll]);
+  // ---- Scroll position per page --------------------------------------------
+  const scrollPositions = useRef<Record<string, number>>({});
+  const activeIdRef = useRef(activePageId);
+  activeIdRef.current = activePageId;
+  useEffect(() => {
+    const onScroll = (e: Event) => {
+      const el = e.target as HTMLElement;
+      if (el?.dataset?.pageScroll === 'true' && activeIdRef.current) scrollPositions.current[activeIdRef.current] = el.scrollTop;
+    };
+    document.addEventListener('scroll', onScroll, true);
+    return () => document.removeEventListener('scroll', onScroll, true);
+  }, []);
+  useLayoutEffect(() => {
+    if (!activePageId) return;
+    const el = document.querySelector<HTMLElement>('[data-page-scroll="true"]');
+    if (el) el.scrollTop = scrollPositions.current[activePageId] ?? 0;
+  }, [activePageId]);
 
-  // ---- Drag-and-Drop .txt / .md Import ----
-  const handleFileDrop = useCallback(
-    async (e: React.DragEvent<HTMLElement>) => {
-      e.preventDefault();
-      setIsDraggingFiles(false);
-      const files = Array.from(e.dataTransfer.files).filter((f) =>
-        /\.(txt|md|markdown)$/i.test(f.name)
-      );
-      if (files.length === 0) return;
+  // ---- Hide the bottom bar while typing on phones ---------------------------
+  useEffect(() => {
+    const update = () => {
+      const el = document.activeElement as HTMLElement | null;
+      const editing = Boolean(el && (el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'range', 'file'].includes((el as HTMLInputElement).type))));
+      setTyping(editing && window.innerWidth < 1024);
+    };
+    const onOut = () => setTimeout(update, 0);
+    document.addEventListener('focusin', update);
+    document.addEventListener('focusout', onOut);
+    return () => {
+      document.removeEventListener('focusin', update);
+      document.removeEventListener('focusout', onOut);
+    };
+  }, []);
 
-      for (const file of files) {
-        const text = await file.text();
-        const title = file.name.replace(/\.(txt|md|markdown)$/i, '') || 'Imported Note';
-        const createdId = await createPage({ title });
-        if (createdId) {
-          const lines = text.replace(/\r\n/g, '\n').split('\n');
-          const blocks: BlockItem[] = (lines.length > 0 ? lines : ['']).map((line) => ({
-            id: crypto.randomUUID(),
-            type: 'paragraph',
-            content: line,
-            checked: false,
-            indent: 0,
-            language: 'typescript',
-            details: '',
-            calloutIcon: '💡',
-            color: 'default',
-            isOpen: false,
-          }));
-          updatePageContent(createdId, { title, blocks });
-        }
-      }
-    },
-    [createPage, updatePageContent]
-  );
-
-
-  // ---- Back-button support (mobile/PWA) ----
-  // Every opened panel and every page switch gets a browser-history entry, so the
-  // system Back button closes the panel / returns to the previous note instead of
-  // exiting the app.
+  // ---- Back button (mobile / PWA) -------------------------------------------
   const overlays = [
-    { open: importOpen, close: () => setImportOpen(false) },
+    { open: importFolderId !== null, close: () => setImportFolderId(null) },
     { open: remindersOpen, close: () => setRemindersOpen(false) },
+    { open: settingsOpen, close: () => setSettingsOpen(false) },
+    { open: trashOpen, close: () => setTrashOpen(false) },
     { open: searchOpen, close: () => setSearchOpen(false) },
     { open: mobileSidebarOpen, close: () => setMobileSidebarOpen(false) },
   ];
@@ -174,11 +139,7 @@ const WorkspaceShell: React.FC = () => {
   overlaysRef.current = overlays;
   const setPageRef = useRef(setActivePageId);
   setPageRef.current = setActivePageId;
-  const navRef = useRef<{ count: number; pageId: string | null; ignorePops: number }>({
-    count: 0,
-    pageId: null,
-    ignorePops: 0,
-  });
+  const navRef = useRef<{ count: number; pageId: string | null; ignorePops: number }>({ count: 0, pageId: null, ignorePops: 0 });
 
   useEffect(() => {
     const onPop = (e: PopStateEvent) => {
@@ -211,47 +172,81 @@ const WorkspaceShell: React.FC = () => {
     const prevPage = nav.pageId;
     nav.count = overlayCount;
     if (pageChanged) nav.pageId = activePageId;
-
-    if (delta > 0) {
-      for (let i = 0; i < delta; i++) window.history.pushState({ folioOverlay: true }, '');
-    } else if (delta < 0) {
-      const back = -delta;
-      if (pageChanged) {
-        // Closing a panel by picking a note: reuse the panel's entry for the note.
-        window.history.replaceState({ folioPage: activePageId }, '');
-        if (back > 1) {
+    try {
+      if (delta > 0) {
+        for (let i = 0; i < delta; i++) window.history.pushState({ folioOverlay: true, folioPage: nav.pageId }, '');
+      } else if (delta < 0) {
+        const back = -delta;
+        if (pageChanged) {
+          window.history.replaceState({ folioPage: activePageId }, '');
+          if (back > 1) {
+            nav.ignorePops++;
+            window.history.go(-(back - 1));
+          }
+        } else {
           nav.ignorePops++;
-          window.history.go(-(back - 1));
+          window.history.go(-back);
         }
-      } else {
-        nav.ignorePops++;
-        window.history.go(-back);
+      } else if (pageChanged) {
+        if (prevPage === null) window.history.replaceState({ folioPage: activePageId }, '');
+        else window.history.pushState({ folioPage: activePageId }, '');
       }
-    } else if (pageChanged) {
-      if (prevPage === null) {
-        window.history.replaceState({ folioPage: activePageId }, '');
-      } else {
-        window.history.pushState({ folioPage: activePageId }, '');
-      }
+    } catch {
+      // history API can throw in sandboxed iframes; navigation still works without it
     }
   }, [authReady, overlayCount, activePageId]);
 
-  // Global Cmd+K / Ctrl+K shortcut for Quick Find
+  // ---- Global shortcuts -----------------------------------------------------
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const k = e.key.toLowerCase();
+      if (k === 'k' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        setSearchOpen((prev) => !prev);
+        setSearchOpen((v) => !v);
+      } else if (k === 'n' && e.altKey) {
+        e.preventDefault();
+        createPage();
+      } else if (e.key === '\\') {
+        e.preventDefault();
+        setDesktopSidebarCollapsed((v) => !v);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [createPage]);
+
+  // ---- Last-resort error reporting (never let a stray promise kill the app) --
+  useEffect(() => {
+    const onRejection = (e: PromiseRejectionEvent) => {
+      console.error('Unhandled promise rejection', e.reason);
+      e.preventDefault();
+    };
+    const onError = (e: ErrorEvent) => {
+      if (String(e.message || '').includes('ResizeObserver')) return;
+      console.error('Unhandled error', e.error || e.message);
+    };
+    window.addEventListener('unhandledrejection', onRejection);
+    window.addEventListener('error', onError);
+    return () => {
+      window.removeEventListener('unhandledrejection', onRejection);
+      window.removeEventListener('error', onError);
+    };
   }, []);
+
+  const importFiles = useCallback(
+    (files: File[], folderId: string) => {
+      runImport(files, folderId).catch((err) => toast.error(`Import failed: ${describeError(err)}`));
+    },
+    [runImport]
+  );
 
   if (!authReady) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-white dark:bg-[#191919]">
-        <div className="text-sm text-stone-400">Loading workspace…</div>
+      <div className="h-dvh w-screen flex items-center justify-center bg-white dark:bg-[#191919]">
+        <div className="text-sm text-stone-400">Loading your notes…</div>
       </div>
     );
   }
@@ -264,61 +259,39 @@ const WorkspaceShell: React.FC = () => {
         isCollapsedDesktop={desktopSidebarCollapsed}
         onCollapseDesktop={() => setDesktopSidebarCollapsed(true)}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenImport={(folderId) => {
-          setImportFolderId(folderId || '');
-          setImportOpen(true);
-        }}
+        onOpenImport={(folderId) => setImportFolderId(folderId || '')}
         onOpenReminders={() => setRemindersOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenTrash={() => setTrashOpen(true)}
+        onImportFiles={importFiles}
       />
 
-      <main
-        className="flex-1 min-w-0 flex flex-col h-full relative"
-        onDragOver={(e) => {
-          if (e.dataTransfer.types.includes('Files')) {
-            e.preventDefault();
-            setIsDraggingFiles(true);
-          }
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-            setIsDraggingFiles(false);
-          }
-        }}
-        onDrop={(e) => void handleFileDrop(e)}
-      >
+      <main className="flex-1 min-w-0 flex flex-col h-full">
         <TopBar
           isCollapsedDesktop={desktopSidebarCollapsed}
           onExpandDesktop={() => setDesktopSidebarCollapsed(false)}
           onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+          saveNow={saveNow}
         />
-        <TabBar
-          openTabs={openTabs}
-          activePageId={activePageId}
-          onSelectTab={handleSelectTab}
-          onCloseTab={handleCloseTab}
-          onNewTab={() => void handleNewTab()}
-        />
+        <div className="hidden lg:block">
+          <TabBar
+            openTabs={openTabs}
+            activePageId={activePageId}
+            onSelectTab={(id) => setActivePageId(id)}
+            onCloseTab={closeTab}
+            onNewTab={() => createPage()}
+          />
+        </div>
+        <OfflineIndicator />
 
-        {isDraggingFiles && (
-          <div className="absolute inset-0 z-50 bg-blue-500/10 backdrop-blur-[1px] border-2 border-dashed border-blue-500 rounded-lg m-2 flex items-center justify-center pointer-events-none">
-            <div className="px-5 py-3 rounded-xl bg-white dark:bg-stone-900 shadow-lg border border-stone-200 dark:border-stone-700 text-sm font-medium text-stone-800 dark:text-stone-100 flex items-center gap-2">
-              <UploadCloud className="w-4 h-4 text-blue-500" />
-              <span>Drop .txt or .md files to import as notes</span>
-            </div>
-          </div>
-        )}
-
-        {/* Due Diary Block Reminder Foreground Banner */}
         {dueReminderBanner && (
-          <div className="px-4 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="shrink-0 px-4 py-2 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/50 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-2 text-amber-950 dark:text-amber-100 min-w-0">
-              <BellRing className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <BellRing className="w-4 h-4 text-amber-600 shrink-0" />
               <span className="font-semibold shrink-0">
-                {dueReminderBanner.pageIcon} {dueReminderBanner.pageTitle}:
+                {dueReminderBanner.pageIcon} {dueReminderBanner.pageTitle || 'Untitled'}
               </span>
-              <span className="truncate">
-                {dueReminderBanner.reminderLabel || dueReminderBanner.blockContent}
-              </span>
+              {dueReminderBanner.label && <span className="truncate">— {dueReminderBanner.label}</span>}
             </span>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -327,76 +300,66 @@ const WorkspaceShell: React.FC = () => {
                   setActivePageId(dueReminderBanner.pageId);
                   dismissDueReminderBanner();
                 }}
-                className="px-2.5 py-1 rounded-md bg-amber-600 text-white font-medium hover:bg-amber-700 cursor-pointer"
+                className="px-2.5 py-1 rounded-md bg-amber-600 text-white font-medium"
               >
-                Open Note
+                Open
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  void snoozeBlockReminder(
-                    dueReminderBanner.pageId,
-                    dueReminderBanner.blockId,
-                    15
-                  )
-                }
-                className="px-2.5 py-1 rounded-md border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+                onClick={() => {
+                  snoozeReminder(dueReminderBanner.pageId, dueReminderBanner.reminderId, 15);
+                  dismissDueReminderBanner();
+                }}
+                className="px-2.5 py-1 rounded-md border border-amber-300 dark:border-amber-800"
               >
-                Snooze 15m
+                Snooze 15 min
               </button>
-              <button
-                type="button"
-                onClick={dismissDueReminderBanner}
-                aria-label="Dismiss reminder"
-                className="p-1 rounded-md text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50"
-              >
+              <button type="button" onClick={dismissDueReminderBanner} aria-label="Dismiss reminder" className="p-1 rounded-md">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
         )}
 
-        {/* Quiet Cloud Sync Prompt when writing as local guest */}
-        {!isCloudMode && !user && (
-          <div className="px-4 py-2 border-b border-stone-200/70 dark:border-stone-800 bg-stone-50/80 dark:bg-[#202020] flex flex-wrap items-center justify-between gap-2 text-xs">
+        {!user && !guestBannerHidden && (
+          <div className="shrink-0 px-4 py-2 border-b border-stone-200/70 dark:border-stone-800 bg-stone-50/80 dark:bg-[#202020] flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-2 text-stone-600 dark:text-stone-300">
-              <Cloud className="w-3.5 h-3.5 text-stone-500 shrink-0" />
-              <span>Working offline on this device. Sign in to sync notes across web and mobile.</span>
+              <Cloud className="w-3.5 h-3.5 shrink-0" />
+              Notes are saved on this device. Sign in to sync between phone and computer.
             </span>
-            <button
-              type="button"
-              onClick={() => void signInWithGoogle()}
-              className="px-3 py-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 font-medium hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Sign in with Google
-            </button>
+            <span className="flex items-center gap-1">
+              <button type="button" onClick={() => void signInWithGoogle()} className="px-3 py-1.5 rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 font-medium">
+                Sign in with Google
+              </button>
+              <button
+                type="button"
+                aria-label="Hide"
+                onClick={() => {
+                  localStorage.setItem(GUEST_BANNER_KEY, '1');
+                  setGuestBannerHidden(true);
+                }}
+                className="p-1.5 rounded-md"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </span>
           </div>
         )}
 
-        {/* Prompt to upload pre-login local drafts into Firebase cloud */}
-        {isCloudMode && hasLocalDraftsToImport && (
-          <div className="px-4 py-2 border-b border-blue-200/80 dark:border-blue-900/60 bg-blue-50/80 dark:bg-blue-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+        {user && hasLocalDraftsToImport && (
+          <div className="shrink-0 px-4 py-2 border-b border-blue-200/80 dark:border-blue-900/60 bg-blue-50/80 dark:bg-blue-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-2 text-blue-900 dark:text-blue-200">
               <UploadCloud className="w-3.5 h-3.5 shrink-0" />
-              <span>You have offline draft notes saved on this device. Import them to your cloud workspace?</span>
+              Notes you wrote before signing in are still on this device. Add them to your account?
             </span>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => void importLocalDraftsToCloud()}
-                className="px-3 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 cursor-pointer"
-              >
-                Import to Cloud
+            <span className="flex items-center gap-1">
+              <button type="button" onClick={() => void importLocalDraftsToCloud()} className="px-3 py-1 rounded-md bg-blue-600 text-white font-medium">
+                Add to account
               </button>
-              <button
-                type="button"
-                onClick={dismissLocalDraftsImport}
-                aria-label="Dismiss import"
-                className="p-1 rounded-md text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50"
-              >
+              <button type="button" onClick={dismissLocalDraftsImport} aria-label="Not now" className="p-1 rounded-md">
                 <X className="w-3.5 h-3.5" />
               </button>
-            </div>
+            </span>
           </div>
         )}
 
@@ -407,29 +370,23 @@ const WorkspaceShell: React.FC = () => {
             <div className="space-y-2.5 pt-6">
               <div className="h-5 w-full rounded bg-stone-100 dark:bg-stone-800 animate-pulse" />
               <div className="h-5 w-5/6 rounded bg-stone-100 dark:bg-stone-800 animate-pulse" />
-              <div className="h-5 w-4/6 rounded bg-stone-100 dark:bg-stone-800 animate-pulse" />
             </div>
           </div>
         ) : activePage ? (
-          <PageView page={activePage} />
+          <PageView key={activePage.id} page={activePage} editorHandle={editorHandle} />
         ) : (
-          <EmptyWorkspaceState />
+          <EmptyWorkspaceState onOpenSidebar={() => setMobileSidebarOpen(true)} />
         )}
+
+        <MobileBottomBar hidden={typing} onOpenPages={() => setMobileSidebarOpen(true)} onOpenSearch={() => setSearchOpen(true)} />
       </main>
 
-      <MobileBottomBar
-        onOpenPages={() => setMobileSidebarOpen(true)}
-        onOpenSearch={() => setSearchOpen(true)}
-      />
-
-      <OfflineIndicator />
-      <SearchModal isOpen={searchOpen} onClose={() => setSearchOpen(false)} />
-      <ImportNotesModal
-        isOpen={importOpen}
-        initialFolderId={importFolderId}
-        onClose={() => setImportOpen(false)}
-      />
-      <RemindersModal isOpen={remindersOpen} onClose={() => setRemindersOpen(false)} />
+      {searchOpen && <SearchModal onClose={() => setSearchOpen(false)} />}
+      {importFolderId !== null && <ImportNotesModal initialFolderId={importFolderId} onClose={() => setImportFolderId(null)} />}
+      {remindersOpen && <RemindersModal onClose={() => setRemindersOpen(false)} />}
+      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {trashOpen && <TrashModal onClose={() => setTrashOpen(false)} />}
+      <Toaster />
     </div>
   );
 };

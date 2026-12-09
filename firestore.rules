@@ -66,8 +66,10 @@ service cloud.firestore {
         'id', 'ownerId', 'name', 'icon', 'order', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'id', 'ownerId', 'name', 'icon', 'order', 'createdAt', 'updatedAt'
+        'id', 'ownerId', 'parentId', 'name', 'icon', 'order', 'createdAt', 'updatedAt'
       ])
+      && (!('parentId' in data) || (data.parentId is string && data.parentId.size() <= 128
+          && data.parentId.matches('^[a-zA-Z0-9_\\-]*$') && data.parentId != folderId))
       && data.id is string && data.id == folderId && isValidId(data.id)
       && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
       && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -240,7 +242,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'icon', 'order', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'name', 'icon', 'order', 'updatedAt']);
 
         allow delete: if isValidId(userId)
           && isValidId(folderId)

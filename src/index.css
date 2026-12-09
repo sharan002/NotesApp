@@ -53,3 +53,258 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(120, 113, 108, 0.4);
 }
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ---------------------------------------------------------------------------
+   Editor (TipTap / ProseMirror)
+   --------------------------------------------------------------------------- */
+.folio-prose {
+  outline: none;
+  min-height: 50vh;
+  font-size: 1rem;
+  line-height: 1.7;
+  color: inherit;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  tab-size: 4;
+  caret-color: currentColor;
+  padding-bottom: 2rem;
+}
+.folio-prose > * + * {
+  margin-top: 0.5em;
+}
+.folio-prose p {
+  margin: 0.25em 0;
+}
+.folio-prose h1,
+.folio-prose h2,
+.folio-prose h3,
+.folio-prose h4 {
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+.folio-prose h1 { font-size: 1.85em; margin: 1.1em 0 0.3em; }
+.folio-prose h2 { font-size: 1.45em; margin: 1em 0 0.3em; }
+.folio-prose h3 { font-size: 1.2em; margin: 0.9em 0 0.25em; }
+.folio-prose h4 { font-size: 1.05em; margin: 0.8em 0 0.2em; }
+.folio-prose > :first-child { margin-top: 0; }
+
+.folio-prose ul,
+.folio-prose ol {
+  padding-left: 1.6em;
+  margin: 0.35em 0;
+}
+.folio-prose ul { list-style: disc; }
+.folio-prose ul ul { list-style: circle; }
+.folio-prose ul ul ul { list-style: square; }
+.folio-prose ol { list-style: decimal; }
+.folio-prose ol ol { list-style: lower-alpha; }
+.folio-prose ol ol ol { list-style: lower-roman; }
+.folio-prose li { margin: 0.1em 0; }
+.folio-prose li > p { margin: 0; }
+
+.folio-prose ul[data-type='taskList'] {
+  list-style: none;
+  padding-left: 0.2em;
+}
+.folio-prose ul[data-type='taskList'] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5em;
+}
+.folio-prose ul[data-type='taskList'] li > label {
+  flex: 0 0 auto;
+  user-select: none;
+  margin-top: 0.3em;
+}
+.folio-prose ul[data-type='taskList'] li > label input {
+  width: 1.05em;
+  height: 1.05em;
+  cursor: pointer;
+  accent-color: #2563eb;
+}
+.folio-prose ul[data-type='taskList'] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.folio-prose ul[data-type='taskList'] li[data-checked='true'] > div {
+  color: #a8a29e;
+  text-decoration: line-through;
+}
+.folio-prose ul[data-type='taskList'] ul[data-type='taskList'] {
+  padding-left: 1.2em;
+}
+
+.folio-prose blockquote {
+  border-left: 3px solid #d6d3d1;
+  padding: 0.1em 0 0.1em 1em;
+  color: #57534e;
+  margin: 0.6em 0;
+}
+.dark .folio-prose blockquote {
+  border-left-color: #57534e;
+  color: #d6d3d1;
+}
+
+.folio-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  padding: 0.12em 0.35em;
+  border-radius: 0.3em;
+  background: rgba(135, 131, 120, 0.15);
+  color: #c2410c;
+}
+.dark .folio-prose code { color: #fb923c; }
+.folio-prose pre {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  line-height: 1.55;
+  background: #f5f5f4;
+  border: 1px solid #e7e5e4;
+  border-radius: 0.6em;
+  padding: 0.9em 1em;
+  overflow-x: auto;
+  white-space: pre;
+  margin: 0.7em 0;
+}
+.dark .folio-prose pre {
+  background: #262626;
+  border-color: #3f3f46;
+}
+.folio-prose pre code {
+  background: none;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+}
+
+.folio-prose hr {
+  border: none;
+  border-top: 1px solid #e7e5e4;
+  margin: 1.4em 0;
+}
+.dark .folio-prose hr { border-top-color: #3f3f46; }
+.folio-prose hr.ProseMirror-selectednode { border-top-color: #3b82f6; }
+
+.folio-prose a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(37, 99, 235, 0.4);
+  cursor: pointer;
+}
+.dark .folio-prose a { color: #60a5fa; }
+.folio-prose a[href^='folio://'] {
+  color: inherit;
+  text-decoration-color: #a8a29e;
+  font-weight: 500;
+}
+.folio-prose a[href^='folio://']::before {
+  content: '↗ ';
+  color: #a8a29e;
+  font-weight: 400;
+}
+
+.folio-prose mark {
+  border-radius: 0.2em;
+  padding: 0 0.1em;
+  color: inherit;
+  box-decoration-break: clone;
+}
+.dark .folio-prose mark { color: #1c1917; }
+/* Coloured text keeps its colour when it is also highlighted. */
+.dark .folio-prose span[style*='color'] > mark { color: inherit; }
+
+.folio-prose table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  margin: 0.8em 0;
+  overflow: hidden;
+}
+.folio-prose .tableWrapper {
+  overflow-x: auto;
+  margin: 0.8em 0;
+}
+.folio-prose td,
+.folio-prose th {
+  border: 1px solid #e7e5e4;
+  padding: 0.35em 0.6em;
+  vertical-align: top;
+  min-width: 3em;
+  position: relative;
+  box-sizing: border-box;
+}
+.dark .folio-prose td,
+.dark .folio-prose th { border-color: #3f3f46; }
+.folio-prose th {
+  background: #fafaf9;
+  font-weight: 600;
+  text-align: left;
+}
+.dark .folio-prose th { background: #262626; }
+.folio-prose td > p,
+.folio-prose th > p { margin: 0; }
+.folio-prose .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgba(59, 130, 246, 0.15);
+  pointer-events: none;
+}
+.folio-prose .column-resize-handle {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  background: #3b82f6;
+  pointer-events: none;
+}
+.folio-prose.resize-cursor { cursor: col-resize; }
+
+.folio-prose img { max-width: 100%; height: auto; }
+.folio-prose .ProseMirror-selectednode { outline: none; }
+.folio-prose [data-type='file-attachment'] { margin: 0.6em 0; }
+
+/* Placeholder */
+.folio-prose p.is-editor-empty:first-child::before,
+.folio-prose .is-empty::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  color: #a8a29e;
+}
+.dark .folio-prose p.is-editor-empty:first-child::before,
+.dark .folio-prose .is-empty::before { color: #57534e; }
+
+/* Find & replace */
+.search-match {
+  background: rgba(250, 204, 21, 0.45);
+  border-radius: 2px;
+}
+.search-match-current {
+  background: rgba(249, 115, 22, 0.65);
+}
+
+/* Drop cursor & gap cursor */
+.ProseMirror-gapcursor:after { border-top-color: currentColor; }
+
+/* Slash / @ trigger text */
+.suggestion {
+  background: rgba(59, 130, 246, 0.12);
+  border-radius: 3px;
+}
+
+@media print {
+  aside, header, nav { display: none !important; }
+}

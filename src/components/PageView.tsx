@@ -1,21 +1,16 @@
-import React, { useMemo, useRef, useState } from 'react';
-import {
-  FileText,
-  Image as ImageIcon,
-  Plus,
-  Smile,
-  X,
-} from 'lucide-react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { BellRing, FileText, Image as ImageIcon, Lock, Plus, Smile, Unlock, X } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { COVER_PRESETS, PAGE_ICONS } from '../lib/starterPages';
-import { BLUEPRINT_LIMITS, type PageDoc } from '../types/workspace';
-import { BlockEditor } from './BlockEditor';
-import { pageToText } from '../lib/plainText';
-import { AtMenu } from './AtMenu';
-
-interface PageViewProps {
-  page: PageDoc;
-}
+import { getPageHtml } from '../lib/docStore';
+import { printPage } from '../lib/exporters';
+import { PAGE_LINK_PREFIX } from '../lib/htmlText';
+import { setPrefs, toggleInList, usePrefs } from '../lib/prefs';
+import { formatReminderDateTime } from '../lib/reminderNotifier';
+import { COVER_PRESETS, PAGE_ICONS, PAGE_TEMPLATES } from '../lib/starterPages';
+import { BLUEPRINT_LIMITS, type BlockItem, type PageDoc } from '../types/workspace';
+import { ErrorBoundary } from './ErrorBoundary';
+import { PageEditor, type PageEditorHandle } from './editor/PageEditor';
+import { PageReminderDialog } from './Reminders';
 
 function formatDateTime(ms: number): string {
   return new Intl.DateTimeFormat(undefined, {
@@ -27,398 +22,441 @@ function formatDateTime(ms: number): string {
   }).format(new Date(ms));
 }
 
-export const PageView: React.FC<PageViewProps> = ({ page }) => {
-  const titleRef = useRef<HTMLInputElement>(null);
-  const titleWrapRef = useRef<HTMLDivElement>(null);
-  const [titleAt, setTitleAt] = useState<{ start: number; query: string } | null>(null);
-  const {
-    pages,
-    setActivePageId,
-    createPage,
-    updatePageContent,
-    updatePageAppearance,
-    syncStatus,
-  } = useWorkspace();
+/** Page ids linked from a page's content (cached per content array). */
+const linkCache = new WeakMap<BlockItem[], Set<string>>();
+function linkedIds(blocks: BlockItem[]): Set<string> {
+  let set = linkCache.get(blocks);
+  if (!set) {
+    set = new Set<string>();
+    const html = getPageHtml(blocks);
+    if (html.includes(PAGE_LINK_PREFIX)) {
+      const re = /folio:\/\/page\/([A-Za-z0-9_-]+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(html))) set.add(m[1]);
+    }
+    linkCache.set(blocks, set);
+  }
+  return set;
+}
 
-  const [showIconPicker, setShowIconPicker] = useState(false);
-  const [showCoverPicker, setShowCoverPicker] = useState(false);
-  const [imgFailed, setImgFailed] = useState(false);
-  const focusFirstBlockRef = useRef<(() => void) | null>(null);
+interface PageViewProps {
+  page: PageDoc;
+  editorHandle: React.MutableRefObject<PageEditorHandle | null>;
+}
+
+export const PageView: React.FC<PageViewProps> = ({ page, editorHandle }) => {
+  const { user, pages, reminders, setActivePageId, createPage, updatePageTitle, updatePageAppearance, restorePage } = useWorkspace();
+  const prefs = usePrefs();
+  const lockedByUser = prefs.readOnlyPages.includes(page.id);
+  const readOnly = lockedByUser || page.isTrashed;
+  const validMs = (ms: unknown) => (typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : 0);
+  const createdMs = validMs(page.createdAtMs) || validMs(page.updatedAtMs) || Date.now();
+  const editedMs = Math.max(validMs(page.updatedAtMs), createdMs);
+  const [picker, setPicker] = useState<null | 'icon' | 'cover'>(null);
+  const [coverFailed, setCoverFailed] = useState(false);
+  const [reminderOpen, setReminderOpen] = useState(false);
+  const [stats, setStats] = useState<{ words: number; chars: number } | null>(null);
+  const titleRef = useRef<HTMLTextAreaElement>(null);
+
+  // Auto-size the title and focus it for brand-new pages.
+  useLayoutEffect(() => {
+    const el = titleRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [page.title]);
+  useEffect(() => {
+    const fresh = !page.title && Date.now() - (page.createdAtMs || 0) < 8000;
+    if (fresh && !readOnly) titleRef.current?.focus();
+    setCoverFailed(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page.id]);
+
+  // Ctrl+P prints the current page (not the whole app).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        editorHandle.current?.saveNow();
+        void printPage(page, user?.uid ?? null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [page, user, editorHandle]);
 
   const subpages = useMemo(
-    () =>
-      pages
-        .filter((p) => !p.isTrashed && p.parentId === page.id)
-        .sort((a, b) => a.order - b.order),
+    () => pages.filter((p) => !p.isTrashed && p.parentId === page.id).sort((a, b) => a.order - b.order),
     [pages, page.id]
   );
-
-  const wordCount = useMemo(() => {
-    const t = pageToText(page.blocks).trim();
-    return t ? t.split(/\s+/).length : 0;
-  }, [page.blocks]);
-
-  const fontClass =
-    page.fontStyle === 'serif'
-      ? 'font-doc-serif'
-      : page.fontStyle === 'mono'
-      ? 'font-doc-mono'
-      : 'font-doc-sans';
-
-  const containerWidthClass = page.fullWidth
-    ? 'max-w-full px-5 sm:px-10 lg:px-16'
-    : 'max-w-3xl mx-auto px-5 sm:px-10 lg:px-12';
-
-  const isGradientCover = page.cover.startsWith('linear-gradient');
-
-  const createdLabel = useMemo(
-    () => formatDateTime(page.createdAtMs || page.updatedAtMs || Date.now()),
-    [page.createdAtMs, page.updatedAtMs]
+  const backlinks = useMemo(
+    () => pages.filter((p) => !p.isTrashed && p.id !== page.id && linkedIds(p.blocks).has(page.id)),
+    [pages, page.id]
+  );
+  const pageReminders = useMemo(
+    () => reminders.filter((r) => r.pageId === page.id && !r.reminderFired).sort((a, b) => a.reminderAt - b.reminderAt),
+    [reminders, page.id]
   );
 
-  const updatedLabel = useMemo(
-    () => formatDateTime(page.updatedAtMs || page.createdAtMs || Date.now()),
-    [page.updatedAtMs, page.createdAtMs]
-  );
+  const isGradient = page.cover.startsWith('linear-gradient');
+  const isBlankPage =
+    !page.title && !readOnly && stats?.chars === 0 && !/<(img|div|table|hr|ul|ol)/i.test(getPageHtml(page.blocks));
 
-  const syncText =
-    syncStatus === 'synced'
-      ? 'Synced'
-      : syncStatus === 'syncing'
-      ? 'Saving…'
-      : syncStatus === 'offline-pending'
-      ? 'Saved offline (queued)'
-      : syncStatus === 'offline-synced'
-      ? 'Cached offline'
-      : 'Local draft';
-
-  return (
-    <div data-page-scroll="true" className={`flex-1 overflow-y-auto ${fontClass}`}>
-      {/* Page Cover Banner */}
+  const header = (
+    <>
       {page.cover && (
-        <div className="group relative h-36 sm:h-48 w-full overflow-hidden bg-stone-200 dark:bg-stone-800">
-          {isGradientCover || imgFailed ? (
-            <div
-              className="w-full h-full"
-              style={{
-                background: isGradientCover
-                  ? page.cover
-                  : 'linear-gradient(135deg, #cbd5e1 0%, #94a3b8 100%)',
-              }}
-            />
+        <div className={`group relative h-32 sm:h-44 ${page.fullWidth ? '-mx-6 sm:-mx-12' : '-mx-5 sm:-mx-10'} overflow-hidden bg-stone-200 dark:bg-stone-800`}>
+          {isGradient || coverFailed ? (
+            <div className="w-full h-full" style={{ background: isGradient ? page.cover : 'linear-gradient(135deg,#cbd5e1,#94a3b8)' }} />
           ) : (
             <img
               src={page.cover}
-              alt={`${page.title || 'Page'} cover`}
+              alt=""
               referrerPolicy="no-referrer"
-              onError={() => setImgFailed(true)}
+              onError={() => setCoverFailed(true)}
               className="w-full h-full object-cover"
             />
           )}
-
-          <div className="absolute bottom-3 right-4 flex items-center gap-2 opacity-100 lg:opacity-0 group-hover:opacity-100 transition-opacity">
-            <button
-              type="button"
-              onClick={() => setShowCoverPicker((v) => !v)}
-              className="px-3 py-1.5 rounded-lg bg-white/90 dark:bg-[#202020]/90 backdrop-blur-xs text-xs font-medium text-stone-800 dark:text-stone-100 border border-stone-200/70 dark:border-stone-700 hover:bg-white cursor-pointer"
-            >
-              Change cover
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                void updatePageAppearance(page.id, { cover: '' });
-                setShowCoverPicker(false);
-              }}
-              aria-label="Remove cover"
-              className="p-1.5 rounded-lg bg-white/90 dark:bg-[#202020]/90 backdrop-blur-xs text-stone-700 dark:text-stone-200 border border-stone-200/70 dark:border-stone-700 hover:bg-white cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          {!readOnly && (
+            <div className="absolute bottom-2 right-3 flex gap-2 lg:opacity-0 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                onClick={() => setPicker((p) => (p === 'cover' ? null : 'cover'))}
+                className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#202020]/90 text-xs font-medium border border-stone-200/70 dark:border-stone-700"
+              >
+                Change cover
+              </button>
+              <button
+                type="button"
+                aria-label="Remove cover"
+                onClick={() => updatePageAppearance(page.id, { cover: '' })}
+                className="p-1.5 rounded-lg bg-white/90 dark:bg-[#202020]/90 border border-stone-200/70 dark:border-stone-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Main Document Sheet */}
-      <div className={`${containerWidthClass} ${page.cover ? 'pt-6' : 'pt-10 sm:pt-14'} pb-24`}>
-        {/* Page Icon & Quick Strip */}
-        <div className="group relative mb-4">
-          <div className="flex items-center gap-3 mb-2">
+      <div className={`group relative ${page.cover ? 'pt-3' : 'pt-8 sm:pt-12'}`}>
+        <div className="flex items-end gap-2 mb-2 min-h-[28px]">
+          {page.icon && (
             <button
               type="button"
               aria-label="Change page icon"
-              onClick={() => {
-                setShowIconPicker((v) => !v);
-                setShowCoverPicker(false);
-              }}
+              disabled={readOnly}
+              onClick={() => setPicker((p) => (p === 'icon' ? null : 'icon'))}
               className={`${
-                page.cover ? '-mt-14 bg-white dark:bg-[#191919] shadow-sm border border-stone-200/60 dark:border-stone-800' : ''
-              } w-14 h-14 rounded-2xl flex items-center justify-center text-4xl hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors cursor-pointer`}
+                page.cover ? '-mt-10 bg-white dark:bg-[#191919] shadow-sm' : ''
+              } w-14 h-14 rounded-2xl flex items-center justify-center text-4xl hover:bg-stone-100 dark:hover:bg-stone-800`}
             >
-              {page.icon || '📄'}
+              {page.icon}
             </button>
+          )}
+          {!readOnly && (
+            <div className="flex flex-wrap gap-1 lg:opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+              <HeaderBtn onClick={() => setPicker((p) => (p === 'icon' ? null : 'icon'))} icon={<Smile className="w-3.5 h-3.5" />}>
+                Icon
+              </HeaderBtn>
+              {!page.cover && (
+                <HeaderBtn
+                  onClick={() => updatePageAppearance(page.id, { cover: COVER_PRESETS[4].value })}
+                  icon={<ImageIcon className="w-3.5 h-3.5" />}
+                >
+                  Cover
+                </HeaderBtn>
+              )}
+              <HeaderBtn onClick={() => setReminderOpen(true)} icon={<BellRing className="w-3.5 h-3.5" />}>
+                Remind me
+              </HeaderBtn>
+              <HeaderBtn onClick={() => createPage({ parentId: page.id })} icon={<Plus className="w-3.5 h-3.5" />}>
+                Sub-page
+              </HeaderBtn>
+            </div>
+          )}
+        </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 opacity-100 lg:opacity-0 group-hover:opacity-100 transition-opacity pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowIconPicker((v) => !v);
-                  setShowCoverPicker(false);
-                }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-800 dark:hover:text-stone-200 cursor-pointer"
-              >
-                <Smile className="w-3.5 h-3.5" />
-                <span>Icon</span>
-              </button>
-              {!page.cover ? (
+        {picker === 'icon' && (
+          <PickerPanel onClose={() => setPicker(null)} title="Choose icon">
+            <div className="grid grid-cols-7 gap-1">
+              {PAGE_ICONS.map((icon) => (
                 <button
+                  key={icon}
                   type="button"
                   onClick={() => {
-                    setImgFailed(false);
-                    void updatePageAppearance(page.id, {
-                      cover: COVER_PRESETS[0].value,
-                    });
+                    updatePageAppearance(page.id, { icon });
+                    setPicker(null);
                   }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-800 dark:hover:text-stone-200 cursor-pointer"
+                  className="h-10 rounded-lg text-xl hover:bg-stone-100 dark:hover:bg-stone-800"
                 >
-                  <ImageIcon className="w-3.5 h-3.5" />
-                  <span>Add cover</span>
+                  {icon}
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowCoverPicker((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-800 dark:hover:text-stone-200 cursor-pointer"
-                >
-                  <ImageIcon className="w-3.5 h-3.5" />
-                  <span>Covers</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => void createPage({ parentId: page.id })}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-800 dark:hover:text-stone-200 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add subpage</span>
-              </button>
+              ))}
             </div>
-          </div>
-
-          {showIconPicker && (
-            <div className="absolute left-0 top-16 z-40 w-72 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#242424] shadow-xl p-3">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium text-stone-500">Choose icon</span>
-                <button
-                  type="button"
-                  onClick={() => setShowIconPicker(false)}
-                  className="text-xs text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
-                >
-                  Close
-                </button>
-              </div>
-              <div className="grid grid-cols-6 gap-1">
-                {PAGE_ICONS.map((icon) => (
-                  <button
-                    key={icon}
-                    type="button"
-                    onClick={() => {
-                      void updatePageAppearance(page.id, { icon });
-                      setShowIconPicker(false);
-                    }}
-                    className="h-10 rounded-lg text-xl hover:bg-stone-100 dark:hover:bg-stone-800 flex items-center justify-center cursor-pointer"
-                  >
-                    {icon}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {showCoverPicker && (
-            <div className="absolute left-0 top-16 z-40 w-80 sm:w-96 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#242424] shadow-xl p-3">
-              <div className="flex items-center justify-between mb-2.5">
-                <span className="text-xs font-medium text-stone-500">Cover gallery</span>
-                <button
-                  type="button"
-                  onClick={() => setShowCoverPicker(false)}
-                  className="text-xs text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
-                >
-                  Done
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                {COVER_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      setImgFailed(false);
-                      void updatePageAppearance(page.id, { cover: preset.value });
-                      setShowCoverPicker(false);
-                    }}
-                    className="group/item relative h-16 rounded-lg overflow-hidden border border-stone-200 dark:border-stone-700 text-left cursor-pointer"
-                  >
-                    {preset.kind === 'image' ? (
-                      <img
-                        src={preset.value}
-                        alt={preset.label}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover group-hover/item:scale-105 transition-transform"
-                      />
-                    ) : (
-                      <div className="w-full h-full" style={{ background: preset.value }} />
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent flex items-end p-1.5">
-                      <span className="text-[11px] font-medium text-white truncate">
-                        {preset.label}
-                      </span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Editable Page Title */}
-        <div
-          ref={titleWrapRef}
-          className="relative mb-2"
-        >
-          <input
-            ref={titleRef}
-            type="text"
-            value={page.title}
-            maxLength={BLUEPRINT_LIMITS.TITLE_MAX}
-            placeholder="Untitled"
-            aria-label="Page title"
-            onChange={(e) => {
-              const val = e.target.value;
-              updatePageContent(page.id, { title: val });
-              const caret = e.target.selectionStart ?? val.length;
-              const m = /(^|\s)@([^\s@]{0,20})$/.exec(val.slice(0, caret));
-              setTitleAt(m ? { start: caret - m[2].length - 1, query: m[2] } : null);
-            }}
-            onBlur={(e) => {
-              // Keep the menu open while focus moves into its date picker
-              if (!titleWrapRef.current?.contains(e.relatedTarget as Node | null)) setTitleAt(null);
-            }}
-            onKeyDown={(e) => {
-              if (titleAt && ['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'Escape'].includes(e.key)) return;
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                focusFirstBlockRef.current?.();
-              }
-            }}
-            className="w-full bg-transparent text-3xl sm:text-4xl font-bold tracking-tight text-stone-900 dark:text-stone-100 placeholder:text-stone-300 dark:placeholder:text-stone-600 focus:outline-none"
-          />
-          {titleAt && (
-            <AtMenu
-              query={titleAt.query}
-              onClose={() => setTitleAt(null)}
-              onSelect={(text) => {
-                const st = titleAt;
-                setTitleAt(null);
-                const end = st.start + 1 + st.query.length;
-                const next = `${page.title.slice(0, st.start)}${text}${page.title.slice(end)}`.slice(
-                  0,
-                  BLUEPRINT_LIMITS.TITLE_MAX
-                );
-                updatePageContent(page.id, { title: next });
-                const caret = Math.min(st.start + text.length, next.length);
-                requestAnimationFrame(() => {
-                  titleRef.current?.focus();
-                  titleRef.current?.setSelectionRange(caret, caret);
-                });
-              }}
-            />
-          )}
-        </div>
-
-        {/* Default Created + Edited Dates & Quiet Unboxed Metadata */}
-        <div
-          data-testid="page-dates-metadata"
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-stone-500 dark:text-stone-400 mb-6 tabular-nums"
-        >
-          <span>Created {createdLabel}</span>
-          <span aria-hidden="true">·</span>
-          <span>Edited {updatedLabel}</span>
-          <span aria-hidden="true">·</span>
-          <span>{wordCount} {wordCount === 1 ? 'word' : 'words'}</span>
-          <span aria-hidden="true">·</span>
-          <span>{syncText}</span>
-        </div>
-
-        {/* Nested Subpages Section (always easy to create nested pages inside pages) */}
-        {subpages.length > 0 && (
-          <div className="mb-6 pb-4 border-b border-stone-200/70 dark:border-stone-800 space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-stone-400 dark:text-stone-500">
-              Subpages
-            </div>
-            {subpages.map((sp) => (
-              <button
-                key={sp.id}
-                type="button"
-                onClick={() => setActivePageId(sp.id)}
-                className="w-full flex items-center gap-2.5 px-2.5 min-h-[40px] rounded-lg text-sm text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800/70 transition-colors text-left cursor-pointer"
-              >
-                <span className="text-base leading-none shrink-0">{sp.icon || '📄'}</span>
-                <span className="underline decoration-stone-300 dark:decoration-stone-700 underline-offset-4 truncate">
-                  {sp.title || 'Untitled'}
-                </span>
-              </button>
-            ))}
             <button
               type="button"
-              onClick={() => void createPage({ parentId: page.id })}
-              className="inline-flex items-center gap-2 px-2.5 min-h-[36px] rounded-lg text-xs text-stone-500 hover:text-stone-800 dark:hover:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800/60 cursor-pointer"
+              onClick={() => {
+                updatePageAppearance(page.id, { icon: '' });
+                setPicker(null);
+              }}
+              className="mt-2 text-xs text-stone-500 hover:underline"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>New subpage inside</span>
+              Remove icon
+            </button>
+          </PickerPanel>
+        )}
+        {picker === 'cover' && (
+          <PickerPanel onClose={() => setPicker(null)} title="Cover">
+            <div className="grid grid-cols-2 gap-2">
+              {COVER_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    setCoverFailed(false);
+                    updatePageAppearance(page.id, { cover: preset.value });
+                    setPicker(null);
+                  }}
+                  className="relative h-14 rounded-lg overflow-hidden border border-stone-200 dark:border-stone-700"
+                >
+                  {preset.kind === 'image' ? (
+                    <img src={preset.value} alt={preset.label} className="w-full h-full object-cover" />
+                  ) : (
+                    <div className="w-full h-full" style={{ background: preset.value }} />
+                  )}
+                  <span className="absolute bottom-1 left-1.5 text-[10px] font-medium text-white drop-shadow">{preset.label}</span>
+                </button>
+              ))}
+            </div>
+          </PickerPanel>
+        )}
+
+        <textarea
+          ref={titleRef}
+          rows={1}
+          value={page.title}
+          readOnly={readOnly}
+          maxLength={BLUEPRINT_LIMITS.TITLE_MAX}
+          placeholder="Untitled"
+          aria-label="Page title"
+          spellCheck={prefs.spellcheck}
+          onChange={(e) => updatePageTitle(page.id, e.target.value.replace(/\n/g, ' '))}
+          onKeyDown={(e) => {
+            const el = e.currentTarget;
+            if (e.key === 'Enter' || (e.key === 'ArrowDown' && el.selectionStart === el.value.length)) {
+              e.preventDefault();
+              editorHandle.current?.focusStart();
+            }
+          }}
+          className="w-full resize-none overflow-hidden bg-transparent text-3xl sm:text-4xl font-bold tracking-tight leading-tight placeholder:text-stone-300 dark:placeholder:text-stone-600 outline-none"
+        />
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 mb-5 text-xs text-stone-400">
+          <span data-testid="page-created">
+            Created{' '}
+            <time dateTime={new Date(createdMs).toISOString()} className="text-stone-500 dark:text-stone-400">
+              {formatDateTime(createdMs)}
+            </time>
+          </span>
+          <span data-testid="page-edited">
+            Edited{' '}
+            <time dateTime={new Date(editedMs).toISOString()} className="text-stone-500 dark:text-stone-400">
+              {formatDateTime(editedMs)}
+            </time>
+          </span>
+          {prefs.showWordCount && stats && (
+            <span>
+              {stats.words.toLocaleString()} words · {stats.chars.toLocaleString()} characters
+            </span>
+          )}
+          {pageReminders.map((r) => (
+            <button
+              key={r.reminderId}
+              type="button"
+              onClick={() => setReminderOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300"
+            >
+              <BellRing className="w-3 h-3" /> {formatReminderDateTime(r.reminderAt)}
+            </button>
+          ))}
+        </div>
+
+        {page.isTrashed && (
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-lg bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-800 dark:text-red-200">
+            <span>This page is in the Trash.</span>
+            <button type="button" onClick={() => restorePage(page.id)} className="font-medium hover:underline">
+              Restore
             </button>
           </div>
         )}
-
-        {/* Block Editor */}
-        <BlockEditor
-          pageId={page.id}
-          blocks={page.blocks}
-          onChange={(nextBlocks) => updatePageContent(page.id, { blocks: nextBlocks })}
-          registerFocusFirst={(fn) => {
-            focusFirstBlockRef.current = fn;
-          }}
-        />
+        {lockedByUser && !page.isTrashed && (
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-lg bg-stone-100 dark:bg-stone-800/60 px-3 py-2 text-xs text-stone-600 dark:text-stone-300">
+            <span className="flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5" /> This page is locked against accidental edits.
+            </span>
+            <button
+              type="button"
+              onClick={() => setPrefs((p) => ({ readOnlyPages: toggleInList(p.readOnlyPages, page.id, false) }))}
+              className="inline-flex items-center gap-1 font-medium hover:underline"
+            >
+              <Unlock className="w-3.5 h-3.5" /> Unlock
+            </button>
+          </div>
+        )}
       </div>
+    </>
+  );
+
+  const footer = (
+    <>
+      {isBlankPage && (
+        <div className="mt-6 rounded-xl border border-dashed border-stone-200 dark:border-stone-700 p-4">
+          <div className="text-xs font-medium text-stone-500 mb-2">Start from a template</div>
+          <div className="flex flex-wrap gap-2">
+            {PAGE_TEMPLATES.filter((t) => t.id !== 'blank').map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  const ed = editorHandle.current?.getEditor();
+                  if (!ed) return;
+                  ed.commands.setContent(t.html(), { emitUpdate: true });
+                  if (!page.title) updatePageTitle(page.id, t.title());
+                  if (page.icon === '📄') updatePageAppearance(page.id, { icon: t.icon });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 dark:border-stone-700 text-sm hover:bg-stone-50 dark:hover:bg-stone-800"
+              >
+                <span>{t.icon}</span> {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {subpages.length > 0 && (
+        <section className="mt-10 pt-4 border-t border-stone-100 dark:border-stone-800">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400 mb-2">Sub-pages</h3>
+          <div className="grid gap-1">
+            {subpages.map((p) => (
+              <PageLinkRow key={p.id} page={p} onOpen={() => setActivePageId(p.id)} />
+            ))}
+          </div>
+        </section>
+      )}
+      {backlinks.length > 0 && (
+        <section className="mt-6 pt-4 border-t border-stone-100 dark:border-stone-800">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400 mb-2">Linked from</h3>
+          <div className="grid gap-1">
+            {backlinks.map((p) => (
+              <PageLinkRow key={p.id} page={p} onOpen={() => setActivePageId(p.id)} />
+            ))}
+          </div>
+        </section>
+      )}
+    </>
+  );
+
+  return (
+    <>
+      <ErrorBoundary inline key={page.id}>
+        <PageEditor
+          page={page}
+          readOnly={readOnly}
+          header={header}
+          footer={footer}
+          handleRef={editorHandle}
+          onAddReminder={() => setReminderOpen(true)}
+          onStats={setStats}
+        />
+      </ErrorBoundary>
+      {reminderOpen && <PageReminderDialog page={page} onClose={() => setReminderOpen(false)} />}
+    </>
+  );
+};
+
+const HeaderBtn: React.FC<{ onClick: () => void; icon: React.ReactNode; children: React.ReactNode }> = ({ onClick, icon, children }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-800 dark:hover:text-stone-200"
+  >
+    {icon}
+    {children}
+  </button>
+);
+
+const PickerPanel: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      if (!ref.current?.contains(e.target as Node)) onClose();
+    };
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const t = setTimeout(() => {
+      document.addEventListener('mousedown', onDown);
+      document.addEventListener('touchstart', onDown);
+    }, 0);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('touchstart', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+  return (
+    <div
+      ref={ref}
+      className="absolute left-0 top-12 z-40 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#242424] shadow-xl p-3"
+    >
+      <div className="text-xs font-medium text-stone-500 mb-2">{title}</div>
+      {children}
     </div>
   );
 };
 
-export const EmptyWorkspaceState: React.FC = () => {
-  const { createPage } = useWorkspace();
+const PageLinkRow: React.FC<{ page: PageDoc; onOpen: () => void }> = ({ page, onOpen }) => (
+  <button
+    type="button"
+    onClick={onOpen}
+    className="flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-sm hover:bg-stone-100 dark:hover:bg-stone-800"
+  >
+    <span className="shrink-0">{page.icon || <FileText className="w-4 h-4 text-stone-400" />}</span>
+    <span className="truncate underline decoration-stone-300 dark:decoration-stone-600 underline-offset-4">{page.title || 'Untitled'}</span>
+  </button>
+);
 
+export const EmptyWorkspaceState: React.FC<{ onOpenSidebar: () => void }> = ({ onOpenSidebar }) => {
+  const { createPage, openTodayJournal } = useWorkspace();
   return (
     <div className="flex-1 flex items-center justify-center p-6">
       <div className="max-w-sm text-center space-y-4">
-        <div className="w-12 h-12 rounded-2xl border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#222] flex items-center justify-center mx-auto text-stone-500">
-          <FileText className="w-6 h-6" />
+        <div className="text-5xl">📝</div>
+        <h2 className="text-lg font-semibold">No page open</h2>
+        <p className="text-sm text-stone-500">Pick a page from the sidebar, or start something new.</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => createPage()}
+            className="px-3.5 py-2 rounded-lg text-sm font-medium bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900"
+          >
+            New page
+          </button>
+          <button
+            type="button"
+            onClick={openTodayJournal}
+            className="px-3.5 py-2 rounded-lg text-sm border border-stone-200 dark:border-stone-700 hover:bg-stone-50 dark:hover:bg-stone-800"
+          >
+            Today's journal
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSidebar}
+            className="lg:hidden px-3.5 py-2 rounded-lg text-sm border border-stone-200 dark:border-stone-700"
+          >
+            Browse pages
+          </button>
         </div>
-        <div className="space-y-1.5">
-          <h2 className="text-lg font-semibold text-stone-900 dark:text-stone-100">
-            No active page selected
-          </h2>
-          <p className="text-sm text-stone-500 dark:text-stone-400">
-            Create a new note or choose a page from your sidebar to start writing offline or online.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => void createPage()}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-sm font-medium hover:opacity-90 transition-opacity cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          <span>New Page</span>
-        </button>
       </div>
     </div>
   );

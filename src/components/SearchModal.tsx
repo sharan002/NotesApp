@@ -1,172 +1,173 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FilePlus2, Moon, Search, Sun, X } from 'lucide-react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { CornerDownLeft, FilePlus2, Search } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { getPageText } from '../lib/docStore';
+import { getFolderPathLabel } from '../lib/folderTree';
+import { makeSnippet } from '../lib/htmlText';
+import { SECRET_FOLDER_ID } from '../lib/secretFolder';
+import type { PageDoc } from '../types/workspace';
+import { isTopDialog } from './Dialog';
 
-interface SearchModalProps {
-  isOpen: boolean;
-  onClose: () => void;
+interface Result {
+  page: PageDoc;
+  snippet: string;
+  score: number;
 }
 
-export const SearchModal: React.FC<SearchModalProps> = ({ isOpen, onClose }) => {
-  const { pages, setActivePageId, createPage, theme, toggleTheme } = useWorkspace();
+function highlight(text: string, query: string): React.ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return text;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="bg-yellow-200 dark:bg-yellow-700/60 rounded-sm">{text.slice(idx, idx + q.length)}</mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
+export const SearchModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const { pages, folders, setActivePageId, createPage } = useWorkspace();
   const [query, setQuery] = useState('');
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const deferred = useDeferredValue(query);
+  const [selected, setSelected] = useState(0);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 20);
-    }
-  }, [isOpen]);
-
-  const results = useMemo(() => {
-    const active = pages.filter((p) => !p.isTrashed);
-    const q = query.trim().toLowerCase();
+  const results = useMemo<Result[]>(() => {
+    const live = pages.filter((p) => !p.isTrashed);
+    const q = deferred.trim().toLowerCase();
     if (!q) {
-      return [...active]
+      return [...live]
         .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
         .slice(0, 12)
-        .map((p) => ({
-          page: p,
-          snippet: p.blocks.find((b) => b.content.trim())?.content || '',
-        }));
+        .map((page) => ({ page, snippet: '', score: 0 }));
     }
+    const terms = q.split(/\s+/).filter(Boolean);
+    const out: Result[] = [];
+    for (const page of live) {
+      const title = (page.title || 'Untitled').toLowerCase();
+      const text = getPageText(page.blocks);
+      const lower = text.toLowerCase();
+      let score = 0;
+      if (title === q) score += 100;
+      else if (title.startsWith(q)) score += 60;
+      else if (title.includes(q)) score += 40;
+      if (lower.includes(q)) score += 20;
+      if (score === 0 && terms.length > 1 && terms.every((t) => title.includes(t) || lower.includes(t))) score += 10;
+      if (score === 0) continue;
+      score += Math.min(5, (page.updatedAtMs || 0) / 1e13);
+      const firstTerm = lower.includes(q) ? q : terms.find((t) => lower.includes(t)) || '';
+      out.push({ page, score, snippet: firstTerm ? makeSnippet(text, firstTerm, 50) : '' });
+    }
+    out.sort((a, b) => b.score - a.score);
+    return out.slice(0, 60);
+  }, [pages, deferred]);
 
-    return active
-      .map((p) => {
-        const titleMatch = (p.title || 'Untitled').toLowerCase().includes(q);
-        const matchedBlock = p.blocks.find((b) => b.content.toLowerCase().includes(q));
-        if (!titleMatch && !matchedBlock) return null;
-        return {
-          page: p,
-          snippet: matchedBlock?.content || p.blocks.find((b) => b.content.trim())?.content || '',
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null)
-      .slice(0, 15);
-  }, [pages, query]);
+  useEffect(() => setSelected(0), [deferred]);
+  useEffect(() => {
+    listRef.current?.querySelector(`[data-index="${selected}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [selected]);
+
+  const showCreate = query.trim().length > 0;
+  const total = results.length + (showCreate ? 1 : 0);
+
+  const choose = (index: number) => {
+    if (index < results.length) {
+      setActivePageId(results[index].page.id);
+      onClose();
+    } else if (showCreate) {
+      createPage({ title: query.trim() });
+      onClose();
+    }
+  };
 
   useEffect(() => {
-    if (!isOpen) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === 'ArrowDown' && results.length > 0) {
-        e.preventDefault();
-        setSelectedIndex((prev) => (prev + 1) % results.length);
-      } else if (e.key === 'ArrowUp' && results.length > 0) {
-        e.preventDefault();
-        setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
-      } else if (e.key === 'Enter' && results[selectedIndex]) {
-        e.preventDefault();
-        setActivePageId(results[selectedIndex].page.id);
-        onClose();
-      }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isTopDialog(boxRef.current)) onClose();
     };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, results, selectedIndex, setActivePageId, onClose]);
-
-  if (!isOpen) return null;
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-14 sm:pt-24 bg-black/45 backdrop-blur-xs p-4"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-[100] flex items-start justify-center bg-black/40 sm:p-4 sm:pt-[12vh]" onMouseDown={onClose}>
       <div
+        ref={boxRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Quick search"
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl rounded-2xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#222222] shadow-2xl overflow-hidden"
+        aria-label="Search"
+        onMouseDown={(e) => e.stopPropagation()}
+        className="w-full sm:max-w-xl h-[100dvh] sm:h-auto sm:max-h-[70vh] flex flex-col sm:rounded-2xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#242424] shadow-2xl overflow-hidden pt-[env(safe-area-inset-top)] sm:pt-0"
       >
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-stone-200/80 dark:border-stone-800">
+        <div className="flex items-center gap-2 px-4 border-b border-stone-100 dark:border-stone-800">
           <Search className="w-4 h-4 text-stone-400 shrink-0" />
           <input
-            ref={inputRef}
-            type="text"
+            autoFocus
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedIndex(0);
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                if (total) setSelected((i) => (i + 1) % total);
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (total) setSelected((i) => (i - 1 + total) % total);
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                choose(selected);
+              }
             }}
-            placeholder="Search pages and notes..."
-            className="flex-1 bg-transparent text-sm text-stone-900 dark:text-stone-100 placeholder:text-stone-400 focus:outline-none"
+            placeholder="Search titles and text…"
+            aria-label="Search notes"
+            className="flex-1 h-14 bg-transparent outline-none text-base"
           />
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close search"
-            className="w-8 h-8 flex items-center justify-center rounded-lg text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800"
-          >
-            <X className="w-4 h-4" />
+          <button type="button" onClick={onClose} className="sm:hidden text-sm text-stone-500 px-2 py-1">
+            Cancel
           </button>
         </div>
-
-        <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
-          {results.length === 0 ? (
-            <div className="py-10 text-center text-sm text-stone-500">
-              No matching notes found
-            </div>
-          ) : (
-            results.map(({ page, snippet }, idx) => (
-              <button
-                key={page.id}
-                type="button"
-                onMouseEnter={() => setSelectedIndex(idx)}
-                onClick={() => {
-                  setActivePageId(page.id);
-                  onClose();
-                }}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-colors cursor-pointer ${
-                  idx === selectedIndex
-                    ? 'bg-stone-100 dark:bg-stone-800'
-                    : 'hover:bg-stone-50 dark:hover:bg-stone-800/50'
-                }`}
-              >
-                <span className="text-lg leading-none shrink-0">{page.icon || '📄'}</span>
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">
-                    {page.title || 'Untitled'}
-                  </div>
-                  {snippet && (
-                    <div className="text-xs text-stone-400 dark:text-stone-500 truncate mt-0.5">
-                      {snippet}
-                    </div>
-                  )}
-                </div>
-              </button>
-            ))
+        <div ref={listRef} className="flex-1 overflow-y-auto py-1">
+          {!deferred.trim() && results.length > 0 && (
+            <div className="px-4 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-stone-400">Recent</div>
           )}
-        </div>
-
-        <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-t border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#1c1c1c] text-xs">
-          <div className="flex items-center gap-2">
+          {results.map((r, i) => {
+            const folderLabel =
+              r.page.folderId === SECRET_FOLDER_ID ? 'Secret' : r.page.folderId ? getFolderPathLabel(folders, r.page.folderId) : '';
+            return (
+              <button
+                key={r.page.id}
+                type="button"
+                data-index={i}
+                onMouseEnter={() => setSelected(i)}
+                onClick={() => choose(i)}
+                className={`w-full flex items-start gap-3 px-4 py-2 text-left ${i === selected ? 'bg-stone-100 dark:bg-stone-800' : ''}`}
+              >
+                <span className="text-lg leading-6 shrink-0">{r.page.icon || '📄'}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium truncate">{highlight(r.page.title || 'Untitled', deferred)}</span>
+                  {r.snippet && <span className="block text-xs text-stone-500 line-clamp-2">{highlight(r.snippet, deferred.trim())}</span>}
+                  {folderLabel && <span className="block text-[11px] text-stone-400 truncate">{folderLabel}</span>}
+                </span>
+                {i === selected && <CornerDownLeft className="w-3.5 h-3.5 text-stone-400 mt-1 hidden sm:block" />}
+              </button>
+            );
+          })}
+          {deferred.trim() && results.length === 0 && <div className="px-4 py-3 text-sm text-stone-500">No pages match “{deferred.trim()}”.</div>}
+          {showCreate && (
             <button
               type="button"
-              onClick={() => {
-                void createPage();
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg hover:bg-stone-200/70 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 cursor-pointer"
+              data-index={results.length}
+              onMouseEnter={() => setSelected(results.length)}
+              onClick={() => choose(results.length)}
+              className={`w-full flex items-center gap-3 px-4 py-2.5 text-left text-sm border-t border-stone-100 dark:border-stone-800 ${
+                selected === results.length ? 'bg-stone-100 dark:bg-stone-800' : ''
+              }`}
             >
-              <FilePlus2 className="w-3.5 h-3.5" />
-              <span>New page</span>
+              <FilePlus2 className="w-4 h-4 text-stone-500" /> Create page “{query.trim()}”
             </button>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg hover:bg-stone-200/70 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 cursor-pointer"
-            >
-              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-              <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
-            </button>
-          </div>
-          <span className="hidden sm:inline text-stone-400">↑↓ Navigate · ↵ Open</span>
+          )}
         </div>
       </div>
     </div>

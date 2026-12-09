@@ -52,6 +52,8 @@ export interface BlockItem {
 export interface FolderDoc {
   id: string;
   ownerId: string;
+  /** Parent folder id ('' = top level). Enables folders inside folders. */
+  parentId?: string;
   name: string;
   icon: string;
   order: number;
@@ -93,7 +95,13 @@ export interface UserProfileDoc {
   updatedAt?: unknown;
 }
 
-export type SyncStatus = 'synced' | 'syncing' | 'offline-pending' | 'offline-synced' | 'local-only';
+export type SyncStatus =
+  | 'synced'
+  | 'syncing'
+  | 'offline-pending'
+  | 'offline-synced'
+  | 'local-only'
+  | 'error';
 
 export const BLUEPRINT_LIMITS = {
   ID_MAX: 128,
@@ -115,7 +123,7 @@ export const BLUEPRINT_LIMITS = {
   REMINDER_LABEL_MAX: 200,
   FILE_NAME_MAX: 255,
   MIME_TYPE_MAX: 128,
-  MAX_ATTACHMENT_BYTES: 7 * 1024 * 1024,
+  MAX_ATTACHMENT_BYTES: Math.floor(6.5 * 1024 * 1024),
   TABLE_ROWS_MAX: 30,
   TABLE_COLS_MAX: 12,
   TABLE_CELL_MAX: 1000,
@@ -246,12 +254,15 @@ export function sanitizeBlocks(blocks: Partial<BlockItem>[]): BlockItem[] {
 }
 
 export function sanitizeFolderFields(folder: Partial<FolderDoc>): {
+  parentId: string;
   name: string;
   icon: string;
   order: number;
 } {
   const cleanName = String(folder.name ?? '').trim().slice(0, BLUEPRINT_LIMITS.FOLDER_NAME_MAX);
+  const rawParent = String(folder.parentId ?? '').replace(/[^a-zA-Z0-9_\-]/g, '');
   return {
+    parentId: rawParent.slice(0, BLUEPRINT_LIMITS.ID_MAX),
     name: cleanName || 'Untitled Folder',
     icon: String(folder.icon ?? '📁').slice(0, BLUEPRINT_LIMITS.ICON_MAX),
     order: typeof folder.order === 'number' && Number.isFinite(folder.order) ? folder.order : 0,

@@ -25,7 +25,7 @@ export default defineConfig(() => {
           name: 'Folio — Offline Notes & Workspace',
           short_name: 'Folio',
           description:
-            'Offline-first block notes and workspace synced seamlessly with Firebase across web and mobile.',
+            'Offline-first notes and documents synced seamlessly with Firebase across web and mobile.',
           theme_color: '#191918',
           background_color: '#ffffff',
           display: 'standalone',

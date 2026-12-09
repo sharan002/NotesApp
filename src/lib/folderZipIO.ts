@@ -1,215 +1,533 @@
-import JSZip from 'jszip';
+/**
+ * Import / export of notes as files (.txt, .md, .html, .docx, .zip) and full backups.
+ */
+import type JSZipType from 'jszip';
 import {
   BLUEPRINT_LIMITS,
-  createEmptyBlock,
   createSafeId,
-  sanitizeBlock,
+  sanitizeFolderFields,
   sanitizePageFields,
-  type BlockItem,
+  type FolderDoc,
   type PageDoc,
 } from '../types/workspace';
+import { buildDocBlocks, getPageHtml, getPageReminders, getPageText } from './docStore';
+import { collectFolderSubtreeIds, buildFolderChildrenMap } from './folderTree';
+import { decodeEntities, escapeHtml, extractAttachmentIds, plainTextToHtml } from './htmlText';
+import { htmlToMarkdown, markdownToHtml } from './markdown';
 
-function sanitizeFileSegment(raw: string): string {
+async function loadJSZip(): Promise<typeof JSZipType> {
+  const mod = await import('jszip');
+  return (mod.default || mod) as unknown as typeof JSZipType;
+}
+
+export function sanitizeFileSegment(raw: string): string {
   const cleaned = raw
     .trim()
-    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
     .replace(/\s+/g, ' ')
-    .slice(0, 80);
+    .replace(/^\.+/, '')
+    .slice(0, 80)
+    .trim();
   return cleaned || 'Untitled';
 }
 
-export function formatPageAsText(page: PageDoc): string {
-  const lines: string[] = [];
-  const title = page.title?.trim() || 'Untitled';
-  const createdStr = page.createdAtMs ? new Date(page.createdAtMs).toLocaleString() : 'Unknown';
-  const editedStr = page.updatedAtMs ? new Date(page.updatedAtMs).toLocaleString() : createdStr;
-
-  lines.push(title);
-  lines.push('='.repeat(Math.min(60, Math.max(8, title.length))));
-  lines.push(`Created: ${createdStr}`);
-  lines.push(`Edited: ${editedStr}`);
-  lines.push('');
-
-  let listCounter = 0;
-  for (const b of page.blocks) {
-    const indent = '  '.repeat(Math.max(0, b.indent || 0));
-    const reminderNote = b.reminderAt
-      ? ` [Reminder: ${new Date(b.reminderAt).toLocaleString()}]`
-      : '';
-
-    if (b.type === 'numbered') {
-      listCounter += 1;
-    } else {
-      listCounter = 0;
-    }
-
-    switch (b.type) {
-      case 'h1':
-        lines.push(`# ${b.content}${reminderNote}`, '');
-        break;
-      case 'h2':
-        lines.push(`## ${b.content}${reminderNote}`, '');
-        break;
-      case 'h3':
-        lines.push(`### ${b.content}${reminderNote}`, '');
-        break;
-      case 'bullet':
-        lines.push(`${indent}- ${b.content}${reminderNote}`);
-        break;
-      case 'numbered':
-        lines.push(`${indent}${listCounter}. ${b.content}${reminderNote}`);
-        break;
-      case 'todo':
-        lines.push(`${indent}- [${b.checked ? 'x' : ' '}] ${b.content}${reminderNote}`);
-        break;
-      case 'quote':
-        lines.push(`> ${b.content}${reminderNote}`, '');
-        break;
-      case 'callout':
-        lines.push(`${b.calloutIcon || '💡'} ${b.content}${reminderNote}`, '');
-        break;
-      case 'code':
-        lines.push(`\`\`\`${b.language || ''}`, b.content, '```', '');
-        break;
-      case 'toggle':
-        lines.push(`▸ ${b.content}${reminderNote}`);
-        if (b.details) lines.push(`  ${b.details}`);
-        lines.push('');
-        break;
-      case 'divider':
-        lines.push('---', '');
-        break;
-      case 'page':
-        lines.push(`[Subpage] ${b.content || 'Untitled'}`, '');
-        break;
-      case 'bookmark':
-        lines.push(`${b.content || 'Bookmark'}: ${b.url || ''}${reminderNote}`, '');
-        break;
-      case 'image':
-        lines.push(`[Image: ${b.fileName || 'image'}]${b.content ? ` ${b.content}` : ''}`, '');
-        break;
-      case 'audio':
-        lines.push(`[Audio: ${b.fileName || 'audio'}]${b.content ? ` ${b.content}` : ''}`, '');
-        break;
-      case 'pdf':
-        lines.push(`[PDF: ${b.fileName || 'document.pdf'}]${b.content ? ` ${b.content}` : ''}`, '');
-        break;
-      case 'table':
-        if (b.tableRows && b.tableRows.length > 0) {
-          for (const row of b.tableRows) {
-            lines.push(`| ${row.cells.join(' | ')} |`);
-          }
-          lines.push('');
-        }
-        break;
-      case 'toc':
-        lines.push('[Table of Contents]', '');
-        break;
-      default:
-        if (b.content || reminderNote) {
-          lines.push(`${indent}${b.content}${reminderNote}`, '');
-        }
-        break;
-    }
-  }
-
-  return lines.join('\n').trimEnd() + '\n';
+export function slugify(raw: string): string {
+  return (raw || 'untitled').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'untitled';
 }
 
-export async function buildFolderZipArchive(
-  folderName: string,
-  allPages: PageDoc[],
-  folderId: string
-): Promise<{ zip: JSZip; fileCount: number; fileName: string }> {
-  const activePages = allPages.filter((p) => !p.isTrashed);
-  const folderPages = collectFolderTreePages(activePages, folderId);
+// ---------------------------------------------------------------------------
+// Converting a file's text to a page document
+// ---------------------------------------------------------------------------
 
-  const zip = new JSZip();
-  const rootDirName = sanitizeFileSegment(folderName);
-  const rootZip = zip.folder(rootDirName) || zip;
+export interface ParsedDocument {
+  title?: string;
+  html: string;
+}
 
-  const folderPageIds = new Set(folderPages.map((p) => p.id));
-  const childrenByParent = new Map<string, PageDoc[]>();
-
-  for (const p of folderPages) {
-    const key = p.parentId && folderPageIds.has(p.parentId) ? p.parentId : '';
-    const list = childrenByParent.get(key) || [];
-    list.push(p);
-    childrenByParent.set(key, list);
+export function parseTextFile(raw: string): ParsedDocument {
+  const text = raw.replace(/\r\n?/g, '\n');
+  const lines = text.split('\n');
+  // Folio's own .txt export header: Title / ===== / Created: / Edited:
+  if (lines.length >= 2 && lines[0].trim() && /^={3,}$/.test(lines[1].trim())) {
+    let i = 2;
+    while (i < lines.length && (/^(Created|Edited):/.test(lines[i]) || lines[i].trim() === '')) i++;
+    return { title: lines[0].trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX), html: plainTextToHtml(lines.slice(i).join('\n')) };
   }
+  return { html: plainTextToHtml(text) };
+}
 
+export function parseMarkdownFile(raw: string): ParsedDocument {
+  const text = raw.replace(/\r\n?/g, '\n');
+  const match = /^\s*#\s+(.+)\n?/.exec(text);
+  if (match) {
+    return {
+      title: match[1].trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+      html: markdownToHtml(text.slice(match[0].length)),
+    };
+  }
+  return { html: markdownToHtml(text) };
+}
+
+export function parseHtmlFile(raw: string): ParsedDocument {
+  let html = raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|style|noscript|iframe|object|embed)[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|style|meta|link)[^>]*>/gi, '');
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  if (bodyMatch) html = bodyMatch[1];
+  html = html.replace(/<\/?(html|head|body)[^>]*>/gi, '').replace(/<title[\s\S]*?<\/title>/gi, '');
+  // Drop inline event handlers and javascript: URLs defensively (the editor schema drops them too).
+  html = html.replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '').replace(/javascript:/gi, '');
+  const title = titleMatch ? decodeEntities(titleMatch[1].replace(/<[^>]+>/g, '')).trim() : undefined;
+  return { title: title ? title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX) : undefined, html: html.trim() || '<p></p>' };
+}
+
+export async function parseDocxFile(buffer: ArrayBuffer): Promise<ParsedDocument> {
+  const mammothModule = await import('mammoth');
+  const mammoth = (mammothModule as unknown as { default?: typeof mammothModule }).default || mammothModule;
+  const result = await mammoth.convertToHtml(
+    { arrayBuffer: buffer },
+    {
+      // Images inside Word files are not imported (they would exceed sync limits).
+      convertImage: mammoth.images.imgElement(() => Promise.resolve({ src: '' })),
+    }
+  );
+  return { html: (result.value || '').replace(/<img[^>]*src=""[^>]*>/g, '') || '<p></p>' };
+}
+
+const TEXT_EXT = /\.(txt|text)$/i;
+const MD_EXT = /\.(md|markdown|mdown)$/i;
+const HTML_EXT = /\.(html|htm)$/i;
+const DOCX_EXT = /\.docx$/i;
+
+export function isImportableName(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (lower.includes('__macosx/') || lower.endsWith('.ds_store')) return false;
+  return TEXT_EXT.test(lower) || MD_EXT.test(lower) || HTML_EXT.test(lower) || DOCX_EXT.test(lower);
+}
+
+export function stripExtension(fileName: string): string {
+  const base = fileName.split('/').pop() || fileName;
+  return base.replace(/\.(txt|text|md|markdown|mdown|html|htm|docx)$/i, '').replace(/^\d+\s*-\s*/, '').trim() || 'Imported note';
+}
+
+async function parseByName(name: string, getText: () => Promise<string>, getBuffer: () => Promise<ArrayBuffer>) {
+  if (DOCX_EXT.test(name)) return parseDocxFile(await getBuffer());
+  const text = await getText();
+  if (MD_EXT.test(name)) return parseMarkdownFile(text);
+  if (HTML_EXT.test(name)) return parseHtmlFile(text);
+  return parseTextFile(text);
+}
+
+function makePage(
+  ownerId: string,
+  opts: { title: string; html: string; folderId: string; parentId?: string; order: number; icon?: string }
+): PageDoc {
+  const now = Date.now();
+  const clean = sanitizePageFields({
+    parentId: opts.parentId || '',
+    folderId: opts.folderId,
+    title: opts.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+    icon: opts.icon || '📝',
+    order: opts.order,
+    blocks: buildDocBlocks(opts.html, []),
+  });
+  return { id: createSafeId('pg'), ownerId, ...clean, createdAtMs: now, updatedAtMs: now };
+}
+
+function makeFolder(ownerId: string, name: string, parentId: string, order: number): FolderDoc {
+  const now = Date.now();
+  const clean = sanitizeFolderFields({ name, parentId, icon: '📁', order });
+  return { id: createSafeId('fld'), ownerId, ...clean, createdAtMs: now, updatedAtMs: now };
+}
+
+export interface ImportResult {
+  pages: PageDoc[];
+  folders: FolderDoc[];
+  skipped: string[];
+}
+
+/** Imports a zip: directories become folders, supported files become notes. */
+export async function importZipBuffer(
+  data: ArrayBuffer | Uint8Array,
+  targetFolderId: string,
+  ownerId: string,
+  startOrder: number
+): Promise<ImportResult> {
+  const JSZip = await loadJSZip();
+  const zip = await JSZip.loadAsync(data);
+  const result: ImportResult = { pages: [], folders: [], skipped: [] };
+  const entries = Object.values(zip.files).filter((e) => !e.dir);
+  const supported = entries.filter((e) => isImportableName(e.name));
+  for (const e of entries) if (!isImportableName(e.name) && !e.name.toLowerCase().includes('__macosx/')) result.skipped.push(e.name);
+  if (supported.length === 0) return result;
+
+  // Strip a single shared wrapper directory (like exported folder zips).
+  const split = supported.map((e) => e.name.split('/').filter(Boolean));
+  const tops = new Set(split.map((parts) => (parts.length > 1 ? parts[0] : '')));
+  const stripTop = tops.size === 1 && !tops.has('');
+
+  const folderByPath = new Map<string, string>();
+  let order = startOrder;
+  const ensureFolder = (dirParts: string[]): string => {
+    if (dirParts.length === 0) return targetFolderId;
+    const key = dirParts.join('/').toLowerCase();
+    const existing = folderByPath.get(key);
+    if (existing) return existing;
+    const parentId = ensureFolder(dirParts.slice(0, -1));
+    const folder = makeFolder(ownerId, dirParts[dirParts.length - 1], parentId, order++);
+    result.folders.push(folder);
+    folderByPath.set(key, folder.id);
+    return folder.id;
+  };
+
+  const items = supported
+    .map((entry, i) => ({ entry, parts: stripTop ? split[i].slice(1) : split[i] }))
+    .sort((a, b) => a.parts.join('/').localeCompare(b.parts.join('/'), undefined, { numeric: true }));
+
+  for (const { entry, parts } of items) {
+    const folderId = ensureFolder(parts.slice(0, -1));
+    const name = parts[parts.length - 1] || entry.name;
+    try {
+      const parsed = await parseByName(
+        name,
+        () => entry.async('string'),
+        () => entry.async('arraybuffer')
+      );
+      result.pages.push(
+        makePage(ownerId, { title: parsed.title || stripExtension(name), html: parsed.html, folderId, order: order++ })
+      );
+    } catch {
+      result.skipped.push(entry.name);
+    }
+  }
+  return result;
+}
+
+export async function importNotesFromFiles(
+  files: File[],
+  targetFolderId: string,
+  ownerId: string,
+  startOrder: number
+): Promise<ImportResult> {
+  const result: ImportResult = { pages: [], folders: [], skipped: [] };
+  let order = startOrder;
+  for (const file of files) {
+    const name = file.name;
+    try {
+      if (/\.zip$/i.test(name)) {
+        const sub = await importZipBuffer(await file.arrayBuffer(), targetFolderId, ownerId, order);
+        result.pages.push(...sub.pages);
+        result.folders.push(...sub.folders);
+        result.skipped.push(...sub.skipped);
+        order += sub.pages.length + sub.folders.length;
+      } else if (isImportableName(name) || file.type.startsWith('text/')) {
+        const parsed = await parseByName(
+          name,
+          () => file.text(),
+          () => file.arrayBuffer()
+        );
+        result.pages.push(
+          makePage(ownerId, {
+            title: parsed.title || stripExtension(name),
+            html: parsed.html,
+            folderId: targetFolderId,
+            order: order++,
+          })
+        );
+      } else {
+        result.skipped.push(name);
+      }
+    } catch {
+      result.skipped.push(name);
+    }
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+export function pageToMarkdown(page: PageDoc): string {
+  const body = htmlToMarkdown(getPageHtml(page.blocks));
+  return `# ${page.title || 'Untitled'}\n\n${body}\n`;
+}
+
+export function pageToPlainText(page: PageDoc): string {
+  const title = page.title || 'Untitled';
+  const created = page.createdAtMs ? new Date(page.createdAtMs).toLocaleString() : '';
+  const edited = page.updatedAtMs ? new Date(page.updatedAtMs).toLocaleString() : created;
+  return `${title}\n${'='.repeat(Math.min(60, Math.max(8, title.length)))}\nCreated: ${created}\nEdited: ${edited}\n\n${getPageText(page.blocks)}\n`;
+}
+
+/** Pages inside a folder subtree (including sub-folders and sub-pages). */
+export function collectFolderTreePages(pages: PageDoc[], folders: FolderDoc[], folderId: string): PageDoc[] {
+  if (!folderId) return pages.filter((p) => !p.isTrashed);
+  const ids = collectFolderSubtreeIds(folders, folderId);
+  return pages.filter((p) => !p.isTrashed && ids.has(p.folderId || ''));
+}
+
+/** Builds a zip mirroring the folder structure: sub-folders and sub-pages become directories. */
+export async function buildFolderZipArchive(
+  rootName: string,
+  allPages: PageDoc[],
+  folders: FolderDoc[],
+  folderId: string
+): Promise<{ zip: JSZipType; fileCount: number; fileName: string }> {
+  const JSZip = await loadJSZip();
+  const zip = new JSZip();
+  const rootDir = zip.folder(sanitizeFileSegment(rootName)) || zip;
+  const active = allPages.filter((p) => !p.isTrashed);
+  const childFolders = buildFolderChildrenMap(folders);
+  const activeIds = new Set(active.map((p) => p.id));
   let fileCount = 0;
 
-  const writeBranch = (parentId: string, container: JSZip, depth: number) => {
-    if (depth > 15) return;
-    const items = [...(childrenByParent.get(parentId) || [])].sort(
-      (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0)
-    );
-    const padWidth = Math.max(2, String(items.length).length);
-    const usedNames = new Set<string>();
+  const writePages = (container: JSZipType, items: PageDoc[], depth: number) => {
+    if (depth > 30) return;
+    const used = new Set<string>();
+    const sorted = [...items].sort((a, b) => a.order - b.order);
+    for (const page of sorted) {
+      let base = sanitizeFileSegment(page.title || 'Untitled');
+      let n = 2;
+      while (used.has(base.toLowerCase())) base = `${sanitizeFileSegment(page.title || 'Untitled')} (${n++})`;
+      used.add(base.toLowerCase());
+      container.file(`${base}.md`, pageToMarkdown(page));
+      fileCount++;
+      const children = active.filter((c) => c.parentId === page.id && (c.folderId || '') === (page.folderId || ''));
+      if (children.length > 0) writePages(container.folder(base) || container, children, depth + 1);
+    }
+  };
 
-    items.forEach((page, idx) => {
-      const orderPrefix = String(idx + 1).padStart(padWidth, '0');
-      const base = `${orderPrefix} - ${sanitizeFileSegment(page.title || 'Untitled')}`;
-      let uniqueBase = base;
-      let counter = 2;
-      while (usedNames.has(uniqueBase.toLowerCase())) {
-        uniqueBase = `${base} (${counter})`;
-        counter += 1;
-      }
-      usedNames.add(uniqueBase.toLowerCase());
-
-      container.file(`${uniqueBase}.txt`, formatPageAsText(page));
-      fileCount += 1;
-
-      const children = childrenByParent.get(page.id) || [];
-      if (children.length > 0) {
-        const subFolder = container.folder(uniqueBase) || container;
-        writeBranch(page.id, subFolder, depth + 1);
-      }
+  const writeFolder = (container: JSZipType, fid: string, depth: number) => {
+    if (depth > 30) return;
+    const rootsHere = active.filter((p) => {
+      if ((p.folderId || '') !== fid) return false;
+      if (!p.parentId || !activeIds.has(p.parentId)) return true;
+      const parent = active.find((x) => x.id === p.parentId);
+      return (parent?.folderId || '') !== fid;
     });
-  };
-
-  writeBranch('', rootZip, 0);
-
-  if (fileCount === 0) {
-    rootZip.file('README.txt', `Folder "${folderName}" currently has no notes.\n`);
-  }
-
-  const archiveFileName = `${rootDirName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'folder'}-notes.zip`;
-  return { zip, fileCount, fileName: archiveFileName };
-}
-
-export function collectFolderTreePages(activePages: PageDoc[], folderId: string): PageDoc[] {
-  const resultMap = new Map<string, PageDoc>();
-  const childrenMap = new Map<string, PageDoc[]>();
-
-  for (const p of activePages) {
-    if (p.parentId) {
-      const list = childrenMap.get(p.parentId) || [];
-      list.push(p);
-      childrenMap.set(p.parentId, list);
-    }
-  }
-
-  const addWithDescendants = (page: PageDoc, depth = 0) => {
-    if (depth > 20 || resultMap.has(page.id)) return;
-    resultMap.set(page.id, page);
-    const children = childrenMap.get(page.id) || [];
-    for (const child of children) {
-      addWithDescendants(child, depth + 1);
+    writePages(container, rootsHere, 0);
+    const used = new Set<string>();
+    for (const sub of childFolders.get(fid) || []) {
+      let name = sanitizeFileSegment(sub.name);
+      let n = 2;
+      while (used.has(name.toLowerCase())) name = `${sanitizeFileSegment(sub.name)} (${n++})`;
+      used.add(name.toLowerCase());
+      writeFolder(container.folder(name) || container, sub.id, depth + 1);
     }
   };
 
-  for (const p of activePages) {
-    if ((p.folderId || '') === folderId) {
-      addWithDescendants(p, 0);
+  writeFolder(rootDir, folderId, 0);
+  if (fileCount === 0) rootDir.file('README.txt', `"${rootName}" has no notes yet.\n`);
+  return { zip, fileCount, fileName: `${slugify(rootName)}-notes.zip` };
+}
+
+export function downloadBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+export async function exportFolderAsZip(
+  name: string,
+  pages: PageDoc[],
+  folders: FolderDoc[],
+  folderId: string
+): Promise<number> {
+  const { zip, fileCount, fileName } = await buildFolderZipArchive(name, pages, folders, folderId);
+  const blob = await zip.generateAsync({ type: 'blob' });
+  downloadBlob(blob, fileName);
+  return fileCount;
+}
+
+// ---------------------------------------------------------------------------
+// Full backup (lossless) and restore
+// ---------------------------------------------------------------------------
+
+export const BACKUP_FILE = 'folio-backup.json';
+
+export interface BackupAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  kind: 'image' | 'audio' | 'pdf';
+  path: string;
+}
+
+export interface BackupData {
+  app: 'folio';
+  version: 2;
+  exportedAt: string;
+  folders: Array<{ id: string; parentId: string; name: string; icon: string; order: number }>;
+  pages: Array<{
+    id: string;
+    parentId: string;
+    folderId: string;
+    title: string;
+    icon: string;
+    cover: string;
+    fontStyle: string;
+    fullWidth: boolean;
+    isFavorite: boolean;
+    isTrashed: boolean;
+    order: number;
+    html: string;
+    reminders: Array<{ id: string; at: number; fired: boolean; label: string }>;
+    createdAtMs: number;
+    updatedAtMs: number;
+  }>;
+  attachments: BackupAttachment[];
+}
+
+export async function buildBackupZip(
+  pages: PageDoc[],
+  folders: FolderDoc[],
+  getAttachment: (id: string) => Promise<{ blob: Blob; fileName: string; mimeType: string; kind: string } | null>
+): Promise<Blob> {
+  const JSZip = await loadJSZip();
+  const zip = new JSZip();
+  const data: BackupData = {
+    app: 'folio',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    folders: folders.map((f) => ({ id: f.id, parentId: f.parentId || '', name: f.name, icon: f.icon, order: f.order })),
+    pages: pages.map((p) => ({
+      id: p.id,
+      parentId: p.parentId,
+      folderId: p.folderId || '',
+      title: p.title,
+      icon: p.icon,
+      cover: p.cover,
+      fontStyle: p.fontStyle,
+      fullWidth: p.fullWidth,
+      isFavorite: p.isFavorite,
+      isTrashed: p.isTrashed,
+      order: p.order,
+      html: getPageHtml(p.blocks),
+      reminders: getPageReminders(p.blocks),
+      createdAtMs: p.createdAtMs || Date.now(),
+      updatedAtMs: p.updatedAtMs || Date.now(),
+    })),
+    attachments: [],
+  };
+
+  const ids = new Set<string>();
+  for (const p of data.pages) for (const id of extractAttachmentIds(p.html)) ids.add(id);
+  for (const id of ids) {
+    try {
+      const att = await getAttachment(id);
+      if (!att) continue;
+      const path = `attachments/${id}-${sanitizeFileSegment(att.fileName)}`;
+      zip.file(path, att.blob);
+      const kind = att.kind === 'audio' || att.kind === 'pdf' ? att.kind : 'image';
+      data.attachments.push({ id, fileName: att.fileName, mimeType: att.mimeType, kind, path });
+    } catch {
+      // Missing attachments are skipped; the note text is still backed up.
     }
   }
 
-  return Array.from(resultMap.values());
+  zip.file(BACKUP_FILE, JSON.stringify(data, null, 1));
+  // Human-readable copies (open with any text editor).
+  const readable = zip.folder('notes (readable)');
+  if (readable) {
+    const used = new Set<string>();
+    for (const p of pages.filter((x) => !x.isTrashed)) {
+      let base = sanitizeFileSegment(p.title || 'Untitled');
+      let n = 2;
+      while (used.has(base.toLowerCase())) base = `${sanitizeFileSegment(p.title || 'Untitled')} (${n++})`;
+      used.add(base.toLowerCase());
+      readable.file(`${base}.md`, pageToMarkdown(p));
+    }
+  }
+  return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
 }
 
+export interface RestorePlan {
+  folders: FolderDoc[];
+  pages: PageDoc[];
+  attachments: Array<{ oldId: string; newId: string; blob: Blob; fileName: string; mimeType: string; kind: 'image' | 'audio' | 'pdf' }>;
+}
+
+/** Reads a backup zip and returns copies with fresh ids, placed under `targetFolderId`. */
+export async function readBackupZip(
+  data: ArrayBuffer | Uint8Array,
+  ownerId: string,
+  targetFolderId: string,
+  startOrder: number
+): Promise<RestorePlan | null> {
+  const JSZip = await loadJSZip();
+  const zip = await JSZip.loadAsync(data);
+  const file = zip.file(BACKUP_FILE);
+  if (!file) return null;
+  const backup = JSON.parse(await file.async('string')) as BackupData;
+  if (backup?.app !== 'folio' || !Array.isArray(backup.pages)) throw new Error('This is not a Folio backup file.');
+
+  const folderMap = new Map<string, string>();
+  for (const f of backup.folders || []) folderMap.set(f.id, createSafeId('fld'));
+  const pageMap = new Map<string, string>();
+  for (const p of backup.pages) pageMap.set(p.id, createSafeId('pg'));
+
+  const attachments: RestorePlan['attachments'] = [];
+  const attMap = new Map<string, string>();
+  for (const a of backup.attachments || []) {
+    const entry = zip.file(a.path);
+    if (!entry) continue;
+    const blob = new Blob([await entry.async('arraybuffer')], { type: a.mimeType });
+    const newId = createSafeId('att');
+    attMap.set(a.id, newId);
+    attachments.push({ oldId: a.id, newId, blob, fileName: a.fileName, mimeType: a.mimeType, kind: a.kind });
+  }
+
+  const now = Date.now();
+  let order = startOrder;
+  const folders: FolderDoc[] = (backup.folders || []).map((f) => {
+    const clean = sanitizeFolderFields({
+      name: f.name,
+      icon: f.icon,
+      order: order++,
+      parentId: f.parentId && folderMap.has(f.parentId) ? folderMap.get(f.parentId) : targetFolderId,
+    });
+    return { id: folderMap.get(f.id)!, ownerId, ...clean, createdAtMs: now, updatedAtMs: now };
+  });
+
+  const pages: PageDoc[] = backup.pages.map((p) => {
+    let html = String(p.html || '<p></p>');
+    for (const [oldId, newId] of attMap) html = html.split(`data-attachment-id="${oldId}"`).join(`data-attachment-id="${newId}"`);
+    for (const [oldId, newId] of pageMap) html = html.split(`folio://page/${oldId}"`).join(`folio://page/${newId}"`);
+    const clean = sanitizePageFields({
+      parentId: p.parentId && pageMap.has(p.parentId) ? pageMap.get(p.parentId) : '',
+      folderId: p.folderId && folderMap.has(p.folderId) ? folderMap.get(p.folderId) : targetFolderId,
+      title: p.title,
+      icon: p.icon,
+      cover: p.cover,
+      fontStyle: p.fontStyle as PageDoc['fontStyle'],
+      fullWidth: p.fullWidth,
+      isFavorite: p.isFavorite,
+      isTrashed: p.isTrashed,
+      order: order++,
+      blocks: buildDocBlocks(html, (p.reminders || []).map((r) => ({ ...r, id: createSafeId('rem') }))),
+    });
+    return {
+      id: pageMap.get(p.id)!,
+      ownerId,
+      ...clean,
+      createdAtMs: p.createdAtMs || now,
+      updatedAtMs: p.updatedAtMs || now,
+    };
+  });
+
+  return { folders, pages, attachments };
+}
+
+/** Computes moving a page (and all its sub-pages) into a folder. */
 export function computeRecursiveFolderMove(
   allPages: PageDoc[],
   rootPageId: string,
@@ -223,24 +541,16 @@ export function computeRecursiveFolderMove(
       childrenMap.set(p.parentId, list);
     }
   }
-
   const movedIds = new Set<string>();
   const stack = [rootPageId];
   while (stack.length > 0) {
     const id = stack.pop()!;
     if (movedIds.has(id)) continue;
     movedIds.add(id);
-    const children = childrenMap.get(id) || [];
-    for (const ch of children) {
-      stack.push(ch.id);
-    }
+    for (const ch of childrenMap.get(id) || []) stack.push(ch.id);
   }
-
   const rootPage = allPages.find((p) => p.id === rootPageId);
-  const clearRootParent = Boolean(
-    rootPage && rootPage.parentId && !movedIds.has(rootPage.parentId)
-  );
-
+  const clearRootParent = Boolean(rootPage && rootPage.parentId && !movedIds.has(rootPage.parentId));
   const now = Date.now();
   const updatedPages = allPages.map((p) => {
     if (!movedIds.has(p.id)) return p;
@@ -251,340 +561,7 @@ export function computeRecursiveFolderMove(
       updatedAtMs: now,
     };
   });
-
   return { movedIds, clearRootParent, updatedPages };
 }
 
-export async function exportFolderAsZip(
-  folderName: string,
-  allPages: PageDoc[],
-  folderId: string
-): Promise<number> {
-  const { zip, fileCount, fileName } = await buildFolderZipArchive(folderName, allPages, folderId);
-  const blob = await zip.generateAsync({ type: 'blob' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
-  return fileCount;
-}
-
-export function parseMarkdownOrTextToBlocks(rawText: string): {
-  extractedTitle?: string;
-  blocks: BlockItem[];
-} {
-  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const lines = normalized.split('\n');
-
-  let startIdx = 0;
-  let extractedTitle: string | undefined;
-
-  // Detect exported Folio header:
-  // Title
-  // ========
-  // Created: ...
-  // Edited: ...
-  if (
-    lines.length >= 2 &&
-    lines[0].trim().length > 0 &&
-    /^={3,}$/.test(lines[1].trim())
-  ) {
-    extractedTitle = lines[0].trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
-    startIdx = 2;
-    while (
-      startIdx < lines.length &&
-      (lines[startIdx].startsWith('Created:') ||
-        lines[startIdx].startsWith('Edited:') ||
-        lines[startIdx].trim() === '')
-    ) {
-      startIdx += 1;
-    }
-  } else if (lines.length >= 1 && lines[0].startsWith('# ')) {
-    extractedTitle = lines[0].slice(2).trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
-    startIdx = 1;
-  }
-
-  const blocks: BlockItem[] = [];
-  let inCode = false;
-  let codeLang = '';
-  let codeLines: string[] = [];
-
-  for (let i = startIdx; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (trimmed.startsWith('```')) {
-      if (!inCode) {
-        inCode = true;
-        codeLang = trimmed.slice(3).trim() || 'typescript';
-        codeLines = [];
-      } else {
-        blocks.push(
-          sanitizeBlock({
-            ...createEmptyBlock('code', codeLines.join('\n')),
-            language: codeLang,
-          })
-        );
-        inCode = false;
-        codeLang = '';
-        codeLines = [];
-      }
-      continue;
-    }
-
-    if (inCode) {
-      codeLines.push(line);
-      continue;
-    }
-
-    if (trimmed === '') {
-      continue;
-    }
-
-    if (/^---+$/.test(trimmed) || /^\*\*\*+$/.test(trimmed)) {
-      blocks.push(createEmptyBlock('divider', ''));
-      continue;
-    }
-
-    if (trimmed.startsWith('### ')) {
-      blocks.push(createEmptyBlock('h3', trimmed.slice(4)));
-      continue;
-    }
-    if (trimmed.startsWith('## ')) {
-      blocks.push(createEmptyBlock('h2', trimmed.slice(3)));
-      continue;
-    }
-    if (trimmed.startsWith('# ')) {
-      blocks.push(createEmptyBlock('h1', trimmed.slice(2)));
-      continue;
-    }
-
-    const leadingSpaces = line.length - line.trimStart().length;
-    const indent = Math.min(BLUEPRINT_LIMITS.BLOCK_INDENT_MAX, Math.floor(leadingSpaces / 2));
-
-    const todoMatch = trimmed.match(/^[-*]\s+\[( |x|X)\]\s+(.*)$/);
-    if (todoMatch) {
-      blocks.push(
-        sanitizeBlock({
-          ...createEmptyBlock('todo', todoMatch[2]),
-          checked: todoMatch[1].toLowerCase() === 'x',
-          indent,
-        })
-      );
-      continue;
-    }
-
-    const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
-    if (bulletMatch) {
-      blocks.push(
-        sanitizeBlock({
-          ...createEmptyBlock('bullet', bulletMatch[1]),
-          indent,
-        })
-      );
-      continue;
-    }
-
-    const numberedMatch = trimmed.match(/^\d+\.\s+(.*)$/);
-    if (numberedMatch) {
-      blocks.push(
-        sanitizeBlock({
-          ...createEmptyBlock('numbered', numberedMatch[1]),
-          indent,
-        })
-      );
-      continue;
-    }
-
-    if (trimmed.startsWith('> ')) {
-      blocks.push(createEmptyBlock('quote', trimmed.slice(2)));
-      continue;
-    }
-
-    blocks.push(createEmptyBlock('paragraph', trimmed));
-  }
-
-  if (inCode && codeLines.length > 0) {
-    blocks.push(
-      sanitizeBlock({
-        ...createEmptyBlock('code', codeLines.join('\n')),
-        language: codeLang,
-      })
-    );
-  }
-
-  if (blocks.length === 0) {
-    blocks.push(createEmptyBlock('paragraph', ''));
-  }
-
-  return {
-    extractedTitle,
-    blocks: blocks.slice(0, BLUEPRINT_LIMITS.BLOCKS_MAX),
-  };
-}
-
-function stripExtension(fileName: string): string {
-  return fileName.replace(/\.(txt|md|markdown|text)$/i, '').trim() || 'Imported Note';
-}
-
-function isSupportedTextPath(filePath: string): boolean {
-  const lower = filePath.toLowerCase();
-  if (lower.includes('__macosx/') || lower.endsWith('/.ds_store') || lower === '.ds_store') {
-    return false;
-  }
-  return /\.(txt|md|markdown|text)$/i.test(lower);
-}
-
-export async function importZipBufferToPages(
-  data: ArrayBuffer | Uint8Array,
-  targetFolderId: string,
-  ownerId: string,
-  startOrder: number
-): Promise<PageDoc[]> {
-  const zip = await JSZip.loadAsync(data);
-  const entries: { path: string; text: string }[] = [];
-
-  const fileEntries = Object.values(zip.files).filter(
-    (entry) => !entry.dir && isSupportedTextPath(entry.name)
-  );
-  fileEntries.sort((a, b) => a.name.localeCompare(b.name));
-
-  for (const entry of fileEntries) {
-    const text = await entry.async('string');
-    entries.push({ path: entry.name, text });
-  }
-
-  if (entries.length === 0) return [];
-
-  // Strip shared single top-level wrapper folder if present (like exported folder zips)
-  const splitPaths = entries.map((e) => e.path.split('/').filter(Boolean));
-  const topSegments = new Set(splitPaths.map((parts) => (parts.length > 1 ? parts[0] : '')));
-  const stripTopWrapper =
-    topSegments.size === 1 && !topSegments.has('') && splitPaths.every((parts) => parts.length > 1);
-
-  const normalizedEntries = entries.map((e, idx) => {
-    const parts = splitPaths[idx];
-    const effectiveParts = stripTopWrapper ? parts.slice(1) : parts;
-    return {
-      relPath: effectiveParts.join('/'),
-      parts: effectiveParts,
-      text: e.text,
-    };
-  });
-
-  // Map path without extension -> pageId so nested folder pages attach cleanly
-  const pathKeyToId = new Map<string, string>();
-  const createdPages: PageDoc[] = [];
-  const now = Date.now();
-  let order = startOrder;
-
-  // Sort shallower entries first so parent pages get created before child pages
-  normalizedEntries.sort((a, b) => a.parts.length - b.parts.length || a.relPath.localeCompare(b.relPath));
-
-  for (const item of normalizedEntries) {
-    const fileName = item.parts[item.parts.length - 1] || 'Imported Note.txt';
-    const baseTitle = stripExtension(fileName);
-    const parsed = parseMarkdownOrTextToBlocks(item.text);
-    const pageTitle = (parsed.extractedTitle || baseTitle).slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
-
-    const parentDirParts = item.parts.slice(0, -1);
-    let parentId = '';
-    if (parentDirParts.length > 0) {
-      const parentKey = parentDirParts.join('/').toLowerCase();
-      if (pathKeyToId.has(parentKey)) {
-        parentId = pathKeyToId.get(parentKey)!;
-      } else {
-        // Create container parent page for subfolder if no matching sibling file existed
-        let grandParentId = '';
-        if (parentDirParts.length > 1) {
-          grandParentId = pathKeyToId.get(parentDirParts.slice(0, -1).join('/').toLowerCase()) || '';
-        }
-        const containerId = createSafeId('pg');
-        const containerTitle = parentDirParts[parentDirParts.length - 1];
-        const cleanContainer = sanitizePageFields({
-          parentId: grandParentId,
-          folderId: targetFolderId,
-          title: containerTitle,
-          icon: '📄',
-          order: order++,
-          blocks: [createEmptyBlock('paragraph', '')],
-        });
-        createdPages.push({
-          id: containerId,
-          ownerId,
-          ...cleanContainer,
-          createdAtMs: now,
-          updatedAtMs: now,
-        });
-        pathKeyToId.set(parentKey, containerId);
-        parentId = containerId;
-      }
-    }
-
-    const pageId = createSafeId('pg');
-    const clean = sanitizePageFields({
-      parentId,
-      folderId: targetFolderId,
-      title: pageTitle,
-      icon: '📝',
-      order: order++,
-      blocks: parsed.blocks,
-    });
-
-    createdPages.push({
-      id: pageId,
-      ownerId,
-      ...clean,
-      createdAtMs: now,
-      updatedAtMs: now,
-    });
-
-    const withoutExtKey = [...parentDirParts, baseTitle].join('/').toLowerCase();
-    pathKeyToId.set(withoutExtKey, pageId);
-  }
-
-  return createdPages;
-}
-
-export async function importNotesFromFiles(
-  files: File[],
-  targetFolderId: string,
-  ownerId: string,
-  startOrder: number
-): Promise<PageDoc[]> {
-  const imported: PageDoc[] = [];
-  let nextOrder = startOrder;
-  const now = Date.now();
-
-  for (const file of files) {
-    const lower = file.name.toLowerCase();
-    if (lower.endsWith('.zip')) {
-      const buf = await file.arrayBuffer();
-      const zipPages = await importZipBufferToPages(buf, targetFolderId, ownerId, nextOrder);
-      imported.push(...zipPages);
-      nextOrder += zipPages.length;
-    } else if (isSupportedTextPath(lower) || file.type.startsWith('text/')) {
-      const text = await file.text();
-      const parsed = parseMarkdownOrTextToBlocks(text);
-      const clean = sanitizePageFields({
-        parentId: '',
-        folderId: targetFolderId,
-        title: (parsed.extractedTitle || stripExtension(file.name)).slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
-        icon: '📝',
-        order: nextOrder++,
-        blocks: parsed.blocks,
-      });
-      imported.push({
-        id: createSafeId('pg'),
-        ownerId,
-        ...clean,
-        createdAtMs: now,
-        updatedAtMs: now,
-      });
-    }
-  }
-
-  return imported;
-}
+export { escapeHtml };

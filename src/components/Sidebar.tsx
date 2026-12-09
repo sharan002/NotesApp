@@ -1,40 +1,55 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
-  ArchiveRestore,
-  Bell,
-  Check,
+  BellRing,
+  CalendarDays,
   ChevronDown,
   ChevronRight,
+  ChevronsLeft,
   Cloud,
   CloudOff,
   Copy,
+  Download,
   FilePlus2,
+  FileUp,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
-  LogIn,
   Lock,
+  LogIn,
   LogOut,
   MoreHorizontal,
-  PanelLeftClose,
   Pencil,
   Plus,
-  RefreshCw,
-  RotateCcw,
   Search,
+  Settings,
   Star,
+  StarOff,
   Trash2,
   Unlock,
-  Upload,
   X,
 } from 'lucide-react';
-import { ConfirmDialog } from './ConfirmDialog';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { SECRET_FOLDER_ID } from '../lib/secretFolder';
+import { exportPage } from '../lib/exporters';
+import { buildFolderChildrenMap, canMoveFolder, canNestPage, sortFolders, sortPages } from '../lib/folderTree';
 import { exportFolderAsZip } from '../lib/folderZipIO';
-import { type FolderDoc, type PageDoc } from '../types/workspace';
+import { setPrefs, toggleInList, usePrefs } from '../lib/prefs';
+import { SECRET_FOLDER_ID } from '../lib/secretFolder';
+import { PAGE_TEMPLATES } from '../lib/starterPages';
+import { describeError, toast } from '../lib/toast';
+import type { FolderDoc, PageDoc } from '../types/workspace';
+import { ConfirmDialog } from './ConfirmDialog';
+import { PromptDialog } from './Dialog';
+import { MoveDialog, type MoveSubject } from './MoveDialog';
+import { Popover } from './editor/Toolbar';
 import { PWAInstallButton } from './PWAInstallButton';
+
+type DropZone = 'before' | 'inside' | 'after';
+type DragItem = { kind: 'page' | 'folder'; id: string };
+
+type Row =
+  | { kind: 'folder'; folder: FolderDoc; depth: number; hasChildren: boolean; expanded: boolean; count: number }
+  | { kind: 'page'; page: PageDoc; depth: number; hasChildren: boolean; expanded: boolean };
 
 interface SidebarProps {
   isOpenMobile: boolean;
@@ -42,1392 +57,1012 @@ interface SidebarProps {
   isCollapsedDesktop: boolean;
   onCollapseDesktop: () => void;
   onOpenSearch: () => void;
-  onOpenImport: (folderId?: string) => void;
+  onOpenImport: (folderId: string) => void;
   onOpenReminders: () => void;
+  onOpenSettings: () => void;
+  onOpenTrash: () => void;
+  onImportFiles: (files: File[], folderId: string) => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
-  isOpenMobile,
-  onCloseMobile,
-  isCollapsedDesktop,
-  onCollapseDesktop,
-  onOpenSearch,
-  onOpenImport,
-  onOpenReminders,
-}) => {
+const DRAG_MIME = 'application/x-folio-item';
+
+export const Sidebar: React.FC<SidebarProps> = (props) => {
+  const ws = useWorkspace();
   const {
     user,
-    isCloudMode,
-    syncStatus,
     pages,
     folders,
-    reminders,
     activePageId,
+    syncStatus,
+    isOnline,
+    reminders,
+    secretUnlocked,
+    signInWithGoogle,
+    signOutUser,
     setActivePageId,
     createPage,
+    createFromTemplate,
+    openTodayJournal,
+    createFolder,
+    renameFolder,
+    moveFolder,
+    setFolderOrder,
+    deleteFolder,
+    movePageToFolder,
+    nestPage,
     renamePage,
     duplicatePage,
     updatePageMeta,
     trashPage,
-    restorePage,
-    deletePagePermanently,
-    createFolder,
-    renameFolder,
-    deleteFolder,
-    movePageToFolder,
-    signInWithGoogle,
-    signOutUser,
-    authError,
-    secretUnlocked,
     unlockSecret,
     lockSecret,
-  } = useWorkspace();
+  } = ws;
+  const prefs = usePrefs();
+  const sortMode = prefs.sortMode;
 
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
-  const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(() => new Set());
-
-  const [menuPageId, setMenuPageId] = useState<string | null>(null);
-  const [moveSubmenuPageId, setMoveSubmenuPageId] = useState<string | null>(null);
-  const [renamingPageId, setRenamingPageId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-
-  const [creatingFolder, setCreatingFolder] = useState(false);
-  const [newFolderDraft, setNewFolderDraft] = useState('');
-  const [menuFolderId, setMenuFolderId] = useState<string | null>(null);
-  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
-  const [renameFolderDraft, setRenameFolderDraft] = useState('');
-
-  const [draggedPageId, setDraggedPageId] = useState<string | null>(null);
-  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
-
-  const [secretOpen, setSecretOpen] = useState(false);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [menu, setMenu] = useState<null | { kind: 'page' | 'folder'; id: string; anchor: HTMLElement }>(null);
+  const [moveSubject, setMoveSubject] = useState<MoveSubject | null>(null);
+  const [newFolderParent, setNewFolderParent] = useState<string | null>(null);
+  const [confirmFolder, setConfirmFolder] = useState<FolderDoc | null>(null);
+  const [templatesAnchor, setTemplatesAnchor] = useState<HTMLElement | null>(null);
+  const [dropTarget, setDropTarget] = useState<null | { key: string; zone: DropZone }>(null);
   const [secretPrompt, setSecretPrompt] = useState(false);
-  const [secretDraft, setSecretDraft] = useState('');
-  const [secretError, setSecretError] = useState(false);
+  const [fileDropActive, setFileDropActive] = useState(false);
+  const dragRef = useRef<DragItem | null>(null);
 
-  const [showTrash, setShowTrash] = useState(false);
-  const [trashSelectMode, setTrashSelectMode] = useState(false);
-  const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(() => new Set());
-  const [confirm, setConfirm] = useState<
-    | { kind: 'trash'; pageId: string; title: string }
-    | { kind: 'purge'; ids: string[]; title: string }
-    | { kind: 'folder'; folderId: string; title: string }
-    | null
-  >(null);
-
-  const renameInputRef = useRef<HTMLInputElement>(null);
-  const renameFolderInputRef = useRef<HTMLInputElement>(null);
-  const newFolderInputRef = useRef<HTMLInputElement>(null);
-
-  // Close menus on outside click
-  useEffect(() => {
-    if (!menuPageId && !menuFolderId) return;
-    const close = () => {
-      setMenuPageId(null);
-      setMoveSubmenuPageId(null);
-      setMenuFolderId(null);
+  // ---------------------------------------------------------------------------
+  // Tree model
+  // ---------------------------------------------------------------------------
+  const model = useMemo(() => {
+    const live = pages.filter((p) => !p.isTrashed);
+    const byId = new Map(live.map((p) => [p.id, p]));
+    const folderIds = new Set(folders.map((f) => f.id));
+    const effFolder = (p: PageDoc) => {
+      const f = p.folderId || '';
+      return f === SECRET_FOLDER_ID || folderIds.has(f) ? f : '';
     };
-    window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
-  }, [menuPageId, menuFolderId]);
-
-  useEffect(() => {
-    if (renamingPageId && renameInputRef.current) {
-      renameInputRef.current.focus();
-      renameInputRef.current.select();
-    }
-  }, [renamingPageId]);
-
-  useEffect(() => {
-    if (renamingFolderId && renameFolderInputRef.current) {
-      renameFolderInputRef.current.focus();
-      renameFolderInputRef.current.select();
-    }
-  }, [renamingFolderId]);
-
-  useEffect(() => {
-    if (creatingFolder && newFolderInputRef.current) {
-      newFolderInputRef.current.focus();
-    }
-  }, [creatingFolder]);
-
-  // Auto-expand ancestor chain and containing folder whenever activePageId changes
-  useEffect(() => {
-    if (!activePageId) return;
-    const map = new Map(pages.map((p) => [p.id, p]));
-    const active = map.get(activePageId);
-    if (active?.folderId) {
-      setExpandedFolderIds((prev) => {
-        if (prev.has(active.folderId!)) return prev;
-        return new Set(prev).add(active.folderId!);
-      });
-    }
-
-    const ancestors: string[] = [];
-    let curr = active;
-    let guard = 0;
-    while (curr?.parentId && guard < 20) {
-      ancestors.push(curr.parentId);
-      curr = map.get(curr.parentId);
-      guard++;
-    }
-    if (ancestors.length > 0) {
-      setExpandedIds((prev) => {
-        const next = new Set(prev);
-        let changed = false;
-        for (const a of ancestors) {
-          if (!next.has(a)) {
-            next.add(a);
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-    }
-  }, [activePageId, pages]);
-
-  const activePages = useMemo(
-    () => pages.filter((p) => !p.isTrashed).sort((a, b) => a.order - b.order),
-    [pages]
-  );
-
-  const sortedFolders = useMemo(
-    () => [...folders].sort((a, b) => a.order - b.order),
-    [folders]
-  );
-
-  const trashedPages = useMemo(() => pages.filter((p) => p.isTrashed), [pages]);
-
-  // Drop selections for pages that left the trash (restored/deleted elsewhere)
-  useEffect(() => {
-    setSelectedTrashIds((prev) => {
-      const valid = new Set(trashedPages.map((p) => p.id));
-      const next = new Set([...prev].filter((id) => valid.has(id)));
-      return next.size === prev.size ? prev : next;
-    });
-    if (trashedPages.length === 0) setTrashSelectMode(false);
-  }, [trashedPages]);
-
-  const toggleTrashSelected = (id: string) =>
-    setSelectedTrashIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  const exitTrashSelect = () => {
-    setTrashSelectMode(false);
-    setSelectedTrashIds(new Set());
-  };
-
-  const restoreSelected = async () => {
-    const ids = [...selectedTrashIds];
-    await Promise.all(ids.map((id) => restorePage(id)));
-    exitTrashSelect();
-  };
-
-  const favoritePages = useMemo(
-    () => activePages.filter((p) => p.isFavorite),
-    [activePages]
-  );
-
-  // Build per-parent map across active pages
-  const childrenMap = useMemo(() => {
-    const map = new Map<string, PageDoc[]>();
-    for (const p of activePages) {
-      if (p.parentId) {
-        const list = map.get(p.parentId) || [];
+    const children = new Map<string, PageDoc[]>();
+    const rootsByFolder = new Map<string, PageDoc[]>();
+    for (const p of live) {
+      const parent = p.parentId ? byId.get(p.parentId) : undefined;
+      if (parent && parent.id !== p.id && effFolder(parent) === effFolder(p)) {
+        const list = children.get(parent.id) || [];
         list.push(p);
-        map.set(p.parentId, list);
+        children.set(parent.id, list);
+      } else {
+        const key = effFolder(p);
+        const list = rootsByFolder.get(key) || [];
+        list.push(p);
+        rootsByFolder.set(key, list);
       }
     }
-    return map;
-  }, [activePages]);
+    const folderChildren = buildFolderChildrenMap(folders);
+    // Count pages per folder subtree (for the badge).
+    const direct = new Map<string, number>();
+    for (const p of live) direct.set(effFolder(p), (direct.get(effFolder(p)) || 0) + 1);
+    return { live, byId, effFolder, children, rootsByFolder, folderChildren, direct };
+  }, [pages, folders]);
 
-  const activeIdsSet = useMemo(() => new Set(activePages.map((p) => p.id)), [activePages]);
-  const folderIdsSet = useMemo(() => {
-    const set = new Set(sortedFolders.map((f) => f.id));
-    set.add(SECRET_FOLDER_ID);
-    return set;
-  }, [sortedFolders]);
+  const expandedFolders = useMemo(() => new Set(prefs.expandedFolders), [prefs.expandedFolders]);
+  const expandedPages = useMemo(() => new Set(prefs.expandedPages), [prefs.expandedPages]);
 
-  // Root pages belonging to a specific folder (or '' for Private/Unfiled)
-  const getRootPagesForFolder = (folderId: string): PageDoc[] => {
-    return activePages.filter((p) => {
-      const pf = p.folderId && folderIdsSet.has(p.folderId) ? p.folderId : '';
-      if (pf !== folderId) return false;
-      if (!p.parentId || !activeIdsSet.has(p.parentId)) return true;
-      const parent = activePages.find((cand) => cand.id === p.parentId);
-      const parentFolder = parent?.folderId && folderIdsSet.has(parent.folderId) ? parent.folderId : '';
-      return parentFolder !== folderId;
-    });
-  };
-
-  const privateRootPages = useMemo(() => getRootPagesForFolder(''), [activePages, folderIdsSet, activeIdsSet]);
-  const secretRootPages = useMemo(
-    () => (secretUnlocked ? getRootPagesForFolder(SECRET_FOLDER_ID) : []),
-    [secretUnlocked, activePages, folderIdsSet, activeIdsSet]
+  const pushPageRows = useCallback(
+    (rows: Row[], list: PageDoc[], depth: number, guard: Set<string>) => {
+      for (const p of sortPages(list, sortMode)) {
+        if (guard.has(p.id)) continue;
+        guard.add(p.id);
+        const kids = model.children.get(p.id) || [];
+        const expanded = expandedPages.has(p.id);
+        rows.push({ kind: 'page', page: p, depth, hasChildren: kids.length > 0, expanded });
+        if (expanded && kids.length) pushPageRows(rows, kids, depth + 1, guard);
+      }
+    },
+    [model, sortMode, expandedPages]
   );
 
-  const submitSecret = () => {
-    if (unlockSecret(secretDraft)) {
-      setSecretPrompt(false);
-      setSecretDraft('');
-      setSecretError(false);
-      setSecretOpen(true);
-    } else {
-      setSecretError(true);
-      setSecretDraft('');
-    }
-  };
+  const folderRows = useMemo(() => {
+    const rows: Row[] = [];
+    const guard = new Set<string>();
+    const visit = (parentId: string, depth: number) => {
+      for (const f of sortFolders(model.folderChildren.get(parentId) || [], sortMode)) {
+        if (guard.has(f.id)) continue;
+        guard.add(f.id);
+        const subFolders = model.folderChildren.get(f.id) || [];
+        const rootPages = model.rootsByFolder.get(f.id) || [];
+        const expanded = expandedFolders.has(f.id);
+        rows.push({
+          kind: 'folder',
+          folder: f,
+          depth,
+          hasChildren: subFolders.length + rootPages.length > 0,
+          expanded,
+          count: model.direct.get(f.id) || 0,
+        });
+        if (expanded) {
+          visit(f.id, depth + 1);
+          pushPageRows(rows, rootPages, depth + 1, new Set());
+        }
+      }
+    };
+    visit('', 0);
+    return rows;
+  }, [model, sortMode, expandedFolders, pushPageRows]);
 
-  const toggleExpand = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
+  const rootPageRows = useMemo(() => {
+    const rows: Row[] = [];
+    pushPageRows(rows, model.rootsByFolder.get('') || [], 0, new Set());
+    return rows;
+  }, [model, pushPageRows]);
 
-  const toggleExpandFolder = (folderId: string) => {
-    setExpandedFolderIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderId)) next.delete(folderId);
-      else next.add(folderId);
-      return next;
-    });
-  };
+  const secretRows = useMemo(() => {
+    const rows: Row[] = [];
+    if (secretUnlocked) pushPageRows(rows, model.rootsByFolder.get(SECRET_FOLDER_ID) || [], 1, new Set());
+    return rows;
+  }, [model, pushPageRows, secretUnlocked]);
 
-  const handleSelectPage = (id: string) => {
-    if (renamingPageId === id) return;
-    setActivePageId(id);
-    setMenuPageId(null);
-    setMoveSubmenuPageId(null);
-    onCloseMobile();
-  };
+  const favorites = useMemo(
+    () => sortPages(model.live.filter((p) => p.isFavorite), 'manual'),
+    [model.live]
+  );
+  const upcomingReminders = reminders.filter((r) => !r.reminderFired).length;
 
-  const handleCreateSubpage = async (parentId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setMenuPageId(null);
-    setExpandedIds((prev) => new Set(prev).add(parentId));
-    await createPage({ parentId });
-    onCloseMobile();
-  };
+  // ---------------------------------------------------------------------------
+  // Actions
+  // ---------------------------------------------------------------------------
+  const openPage = useCallback(
+    (id: string) => {
+      setActivePageId(id);
+      props.onCloseMobile();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [setActivePageId, props.onCloseMobile]
+  );
 
-  const startRename = (page: PageDoc) => {
-    setMenuPageId(null);
-    setMoveSubmenuPageId(null);
-    setRenamingPageId(page.id);
-    setRenameDraft(page.title || '');
-  };
+  const toggleFolder = useCallback((id: string, on?: boolean) => {
+    setPrefs((p) => ({ expandedFolders: toggleInList(p.expandedFolders, id, on) }));
+  }, []);
+  const togglePage = useCallback((id: string, on?: boolean) => {
+    setPrefs((p) => ({ expandedPages: toggleInList(p.expandedPages, id, on) }));
+  }, []);
 
-  const commitRename = async (pageId: string) => {
-    const draft = renameDraft;
-    setRenamingPageId(null);
-    await renamePage(pageId, draft);
-  };
+  const newPageIn = useCallback(
+    (folderId: string, parentId?: string) => {
+      if (folderId && folderId !== SECRET_FOLDER_ID) toggleFolder(folderId, true);
+      if (parentId) togglePage(parentId, true);
+      createPage({ folderId, parentId });
+      props.onCloseMobile();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [createPage, toggleFolder, togglePage, props.onCloseMobile]
+  );
 
-  const handleCreateFolderSubmit = async () => {
-    const trimmed = newFolderDraft.trim();
-    setCreatingFolder(false);
-    setNewFolderDraft('');
-    if (!trimmed) return;
-    const newId = await createFolder(trimmed, '📁');
-    setExpandedFolderIds((prev) => new Set(prev).add(newId));
-  };
-
-  const startRenameFolder = (folder: FolderDoc) => {
-    setMenuFolderId(null);
-    setRenamingFolderId(folder.id);
-    setRenameFolderDraft(folder.name);
-  };
-
-  const commitRenameFolder = async (folderId: string) => {
-    const draft = renameFolderDraft.trim();
-    setRenamingFolderId(null);
-    if (draft) {
-      await renameFolder(folderId, draft);
-    }
-  };
-
-  const renderPageRows = (items: PageDoc[], depth: number) => {
-    if (items.length === 0) return null;
-
-    return items.map((page) => {
-      const children = (childrenMap.get(page.id) || []).filter(
-        (c) => (c.folderId || '') === (page.folderId || '')
+  /** Put `pageId` next to `target` (same folder & parent), before or after it. */
+  const placePageNear = useCallback(
+    (pageId: string, target: PageDoc, zone: 'before' | 'after') => {
+      const page = model.byId.get(pageId);
+      if (!page || page.id === target.id) return;
+      const targetParent = target.parentId && model.byId.get(target.parentId) ? target.parentId : '';
+      const targetFolder = model.effFolder(target);
+      if (targetParent) {
+        if (page.parentId !== targetParent && !nestPage(pageId, targetParent)) return;
+      } else if (model.effFolder(page) !== targetFolder || page.parentId) {
+        movePageToFolder(pageId, targetFolder);
+      }
+      if (sortMode !== 'manual') return;
+      const siblings = sortPages(
+        (targetParent ? model.children.get(targetParent) : model.rootsByFolder.get(targetFolder))?.filter((p) => p.id !== pageId) || [],
+        'manual'
       );
-      const hasChildren = children.length > 0;
-      const isExpanded = expandedIds.has(page.id);
-      const isActive = page.id === activePageId;
-      const isMenuOpen = menuPageId === page.id;
-      const isRenaming = renamingPageId === page.id;
-      const isMoveOpen = moveSubmenuPageId === page.id;
+      const idx = siblings.findIndex((p) => p.id === target.id);
+      if (idx < 0) return;
+      const neighbor = zone === 'before' ? siblings[idx - 1] : siblings[idx + 1];
+      const order =
+        neighbor === undefined
+          ? target.order + (zone === 'before' ? -1 : 1)
+          : (target.order + neighbor.order) / 2;
+      updatePageMeta(pageId, { order });
+    },
+    [model, nestPage, movePageToFolder, updatePageMeta, sortMode]
+  );
 
+  const placeFolderNear = useCallback(
+    (folderId: string, target: FolderDoc, zone: 'before' | 'after') => {
+      if (folderId === target.id) return;
+      const parent = target.parentId && folders.some((f) => f.id === target.parentId) ? target.parentId : '';
+      if (!canMoveFolder(folders, folderId, parent)) {
+        toast.error("A folder can't be moved inside itself.");
+        return;
+      }
+      if (!moveFolder(folderId, parent)) return;
+      if (sortMode !== 'manual') return;
+      const siblings = sortFolders((model.folderChildren.get(parent) || []).filter((f) => f.id !== folderId), 'manual');
+      const idx = siblings.findIndex((f) => f.id === target.id);
+      if (idx < 0) return;
+      const neighbor = zone === 'before' ? siblings[idx - 1] : siblings[idx + 1];
+      const order = neighbor === undefined ? target.order + (zone === 'before' ? -1 : 1) : (target.order + neighbor.order) / 2;
+      setFolderOrder(folderId, order);
+    },
+    [folders, model, moveFolder, setFolderOrder, sortMode]
+  );
+
+  const handleDrop = useCallback(
+    (item: DragItem, target: { kind: 'page' | 'folder' | 'root-pages' | 'root-folders' | 'secret'; id: string }, zone: DropZone) => {
+      if (item.kind === 'page') {
+        if (target.kind === 'folder') {
+          movePageToFolder(item.id, target.id);
+          toggleFolder(target.id, true);
+        } else if (target.kind === 'root-pages' || target.kind === 'root-folders') {
+          movePageToFolder(item.id, '');
+        } else if (target.kind === 'secret') {
+          movePageToFolder(item.id, SECRET_FOLDER_ID);
+        } else if (target.kind === 'page') {
+          const tp = model.byId.get(target.id);
+          if (!tp) return;
+          if (zone === 'inside') {
+            if (!canNestPage(pages, item.id, target.id)) {
+              toast.error("A page can't be moved inside itself.");
+              return;
+            }
+            if (nestPage(item.id, target.id)) togglePage(target.id, true);
+          } else placePageNear(item.id, tp, zone);
+        }
+      } else {
+        if (target.kind === 'folder') {
+          const tf = folders.find((f) => f.id === target.id);
+          if (!tf) return;
+          if (zone === 'inside') {
+            if (moveFolder(item.id, target.id)) toggleFolder(target.id, true);
+          } else placeFolderNear(item.id, tf, zone);
+        } else if (target.kind === 'root-folders' || target.kind === 'root-pages') {
+          moveFolder(item.id, '');
+        } else if (target.kind === 'page') {
+          // Dropping a folder onto a page: move the folder next to the page's folder.
+          const tp = model.byId.get(target.id);
+          const pf = tp ? model.effFolder(tp) : '';
+          if (pf && pf !== SECRET_FOLDER_ID && pf !== item.id) moveFolder(item.id, pf);
+        }
+      }
+    },
+    [folders, model, pages, moveFolder, movePageToFolder, nestPage, placeFolderNear, placePageNear, toggleFolder, togglePage]
+  );
+
+  // Drag handlers shared by all rows (kept stable for memoised rows).
+  const dnd = useMemo(
+    () => ({
+      start(e: React.DragEvent, item: DragItem) {
+        dragRef.current = item;
+        e.dataTransfer.effectAllowed = 'move';
+        try {
+          e.dataTransfer.setData(DRAG_MIME, JSON.stringify(item));
+          e.dataTransfer.setData('text/plain', item.id);
+        } catch {
+          // some browsers restrict custom types; dragRef is the source of truth
+        }
+      },
+      end() {
+        dragRef.current = null;
+        setDropTarget(null);
+      },
+    }),
+    []
+  );
+
+  const rowDragOver = useCallback((e: React.DragEvent, key: string, kind: 'page' | 'folder') => {
+    const item = dragRef.current;
+    if (!item) return;
+    if (item.kind === 'folder' && kind === 'page') return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const y = (e.clientY - rect.top) / rect.height;
+    let zone: DropZone = 'inside';
+    if (!(item.kind === 'page' && kind === 'folder')) zone = y < 0.28 ? 'before' : y > 0.72 ? 'after' : 'inside';
+    setDropTarget((cur) => (cur && cur.key === key && cur.zone === zone ? cur : { key, zone }));
+  }, []);
+
+  const rowDrop = useCallback(
+    (e: React.DragEvent, target: { kind: 'page' | 'folder'; id: string }) => {
+      const item = dragRef.current;
+      const zone = dropTarget?.zone || 'inside';
+      setDropTarget(null);
+      dragRef.current = null;
+      if (!item) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (item.id === target.id) return;
+      handleDrop(item, target, zone);
+    },
+    [dropTarget, handleDrop]
+  );
+
+  const sectionDropProps = (kind: 'root-pages' | 'root-folders' | 'secret', key: string) => ({
+    onDragOver: (e: React.DragEvent) => {
+      const item = dragRef.current;
+      if (!item) return;
+      if (kind === 'secret' && item.kind !== 'page') return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      setDropTarget((cur) => (cur?.key === key ? cur : { key, zone: 'inside' }));
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropTarget((cur) => (cur?.key === key ? null : cur));
+    },
+    onDrop: (e: React.DragEvent) => {
+      const item = dragRef.current;
+      setDropTarget(null);
+      dragRef.current = null;
+      if (!item) return;
+      e.preventDefault();
+      handleDrop(item, { kind, id: '' }, 'inside');
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Row rendering
+  // ---------------------------------------------------------------------------
+  const rowHandlers = useRef({
+    openPage,
+    toggleFolder,
+    togglePage,
+    newPageIn,
+    setMenu,
+    setRenaming,
+    renamePage,
+    renameFolder,
+    rowDragOver,
+    rowDrop,
+    dnd,
+    setDropTarget,
+  });
+  rowHandlers.current = {
+    openPage,
+    toggleFolder,
+    togglePage,
+    newPageIn,
+    setMenu,
+    setRenaming,
+    renamePage,
+    renameFolder,
+    rowDragOver,
+    rowDrop,
+    dnd,
+    setDropTarget,
+  };
+
+  const renderRows = (rows: Row[]) =>
+    rows.map((row) => {
+      const key = row.kind === 'folder' ? `f:${row.folder.id}` : `p:${row.page.id}`;
       return (
-        <div key={page.id}>
-          <div
-            role="button"
-            tabIndex={0}
-            draggable={!isRenaming}
-            onDragStart={(e) => {
-              setDraggedPageId(page.id);
-              e.dataTransfer.setData('text/plain', page.id);
-              e.dataTransfer.effectAllowed = 'move';
-            }}
-            onDragEnd={() => {
-              setDraggedPageId(null);
-              setDragOverFolderId(null);
-            }}
-            onClick={() => handleSelectPage(page.id)}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              startRename(page);
-            }}
-            onKeyDown={(e) => {
-              if (isRenaming) return;
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                handleSelectPage(page.id);
-              }
-            }}
-            style={{ paddingLeft: `${8 + Math.min(depth, 8) * 14}px` }}
-            className={`group relative flex items-center gap-1.5 pr-2 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm transition-colors cursor-pointer select-none ${
-              isActive
-                ? 'bg-stone-200/80 dark:bg-stone-800 text-stone-900 dark:text-stone-100 font-medium'
-                : 'text-stone-600 dark:text-stone-300 hover:bg-stone-200/50 dark:hover:bg-stone-800/60'
-            }`}
-          >
-            <button
-              type="button"
-              aria-label={isExpanded ? 'Collapse subpages' : 'Expand subpages'}
-              onClick={(e) => toggleExpand(page.id, e)}
-              className={`w-6 h-6 flex items-center justify-center rounded hover:bg-stone-300/60 dark:hover:bg-stone-700 shrink-0 ${
-                hasChildren ? 'opacity-100' : 'opacity-0 group-hover:opacity-60'
-              }`}
-            >
-              {isExpanded ? (
-                <ChevronDown className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            <span className="text-base leading-none shrink-0">{page.icon || '📄'}</span>
-
-            {isRenaming ? (
-              <input
-                ref={renameInputRef}
-                type="text"
-                value={renameDraft}
-                maxLength={300}
-                aria-label="Rename page"
-                onClick={(e) => e.stopPropagation()}
-                onChange={(e) => setRenameDraft(e.target.value)}
-                onBlur={() => void commitRename(page.id)}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void commitRename(page.id);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setRenamingPageId(null);
-                  }
-                }}
-                className="flex-1 min-w-0 bg-white dark:bg-[#191919] px-1.5 py-0.5 rounded border border-blue-500 text-sm text-stone-900 dark:text-stone-100 focus:outline-none"
-              />
-            ) : (
-              <span className="flex-1 truncate">{page.title || 'Untitled'}</span>
-            )}
-
-            {!isRenaming && (
-              <div className="flex items-center gap-0.5 opacity-100 lg:opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-                <button
-                  type="button"
-                  aria-label="Page actions"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuFolderId(null);
-                    setMoveSubmenuPageId(null);
-                    setMenuPageId(isMenuOpen ? null : page.id);
-                  }}
-                  className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500 dark:text-stone-400"
-                >
-                  <MoreHorizontal className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Add subpage"
-                  title="Add page inside"
-                  onClick={(e) => void handleCreateSubpage(page.id, e)}
-                  className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500 dark:text-stone-400"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            {isMenuOpen && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="absolute right-2 top-full mt-1 z-50 w-56 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#252525] shadow-lg p-1 text-xs"
-              >
-                <button
-                  type="button"
-                  onClick={() => startRename(page)}
-                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  <span>Rename</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => void handleCreateSubpage(page.id, e)}
-                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add page inside</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMoveSubmenuPageId(isMoveOpen ? null : page.id)}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                >
-                  <span className="flex items-center gap-2">
-                    <FolderInput className="w-3.5 h-3.5" />
-                    <span>Move to folder</span>
-                  </span>
-                  <ChevronRight className="w-3.5 h-3.5 text-stone-400" />
-                </button>
-
-                {isMoveOpen && (
-                  <div className="mx-1 my-1 rounded-lg border border-stone-200/80 dark:border-stone-700 bg-stone-50 dark:bg-[#1d1d1d] p-1 space-y-0.5 max-h-40 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void movePageToFolder(page.id, '');
-                        setMenuPageId(null);
-                        setMoveSubmenuPageId(null);
-                      }}
-                      className="w-full flex items-center justify-between px-2 py-1.5 rounded hover:bg-stone-200/70 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                    >
-                      <span className="truncate">Private (No folder)</span>
-                      {!(page.folderId || '') && <Check className="w-3 h-3 text-blue-500" />}
-                    </button>
-                    {secretUnlocked && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void movePageToFolder(page.id, SECRET_FOLDER_ID);
-                          setSecretOpen(true);
-                          setMenuPageId(null);
-                          setMoveSubmenuPageId(null);
-                        }}
-                        className="w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-stone-200/70 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                      >
-                        <span className="truncate">🔒 Secret</span>
-                        {page.folderId === SECRET_FOLDER_ID && <Check className="w-3 h-3 text-blue-500 shrink-0" />}
-                      </button>
-                    )}
-                    {sortedFolders.map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => {
-                          void movePageToFolder(page.id, f.id);
-                          setExpandedFolderIds((prev) => new Set(prev).add(f.id));
-                          setMenuPageId(null);
-                          setMoveSubmenuPageId(null);
-                        }}
-                        className="w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-stone-200/70 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                      >
-                        <span className="truncate">
-                          {f.icon} {f.name}
-                        </span>
-                        {page.folderId === f.id && <Check className="w-3 h-3 text-blue-500 shrink-0" />}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    void updatePageMeta(page.id, { isFavorite: !page.isFavorite });
-                    setMenuPageId(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                >
-                  <Star className="w-3.5 h-3.5" />
-                  <span>{page.isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void duplicatePage(page.id);
-                    setMenuPageId(null);
-                    onCloseMobile();
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Duplicate</span>
-                </button>
-                <div className="my-1 border-t border-stone-100 dark:border-stone-800" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirm({ kind: 'trash', pageId: page.id, title: page.title || 'Untitled' });
-                    setMenuPageId(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Move to Trash</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {isExpanded && depth < 20 && renderPageRows(children, depth + 1)}
-        </div>
+        <TreeRow
+          key={key}
+          row={row}
+          rowKey={key}
+          active={row.kind === 'page' && row.page.id === activePageId}
+          renaming={renaming === (row.kind === 'folder' ? row.folder.id : row.page.id)}
+          drop={dropTarget?.key === key ? dropTarget.zone : null}
+          handlers={rowHandlers}
+        />
       );
     });
-  };
 
-  const syncLabel = useMemo(() => {
-    switch (syncStatus) {
-      case 'synced':
-        return { icon: <Cloud className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />, text: 'Cloud synced' };
-      case 'syncing':
-        return { icon: <RefreshCw className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 animate-spin" />, text: 'Syncing…' };
-      case 'offline-pending':
-        return { icon: <CloudOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />, text: 'Offline · Queued' };
-      case 'offline-synced':
-        return { icon: <CloudOff className="w-3.5 h-3.5 text-stone-500" />, text: 'Offline · Cached' };
-      default:
-        return { icon: <CloudOff className="w-3.5 h-3.5 text-stone-500" />, text: 'Device only' };
-    }
-  }, [syncStatus]);
+  // ---------------------------------------------------------------------------
+  // Menus
+  // ---------------------------------------------------------------------------
+  const menuPage = menu?.kind === 'page' ? model.byId.get(menu.id) : undefined;
+  const menuFolder = menu?.kind === 'folder' ? folders.find((f) => f.id === menu.id) : undefined;
+  const closeMenu = () => setMenu(null);
 
-  const upcomingCount = useMemo(
-    () => reminders.filter((r) => !r.reminderFired).length,
-    [reminders]
-  );
+  const syncLabel = !user
+    ? 'Saved on this device'
+    : !isOnline
+    ? 'Offline · changes saved on device'
+    : syncStatus === 'syncing'
+    ? 'Syncing…'
+    : syncStatus === 'error'
+    ? 'Sync problem — retrying'
+    : syncStatus === 'offline-pending'
+    ? 'Waiting to sync'
+    : 'All changes synced';
 
-  const sidebarContent = (
-    <aside
-      aria-label="Workspace navigation"
-      className="h-full w-72 lg:w-[260px] flex flex-col bg-[#f7f7f5] dark:bg-[#202020] border-r border-stone-200/80 dark:border-stone-800 select-none"
+  const content = (
+    <div
+      className="flex flex-col h-full"
+      onDragOver={(e) => {
+        if (!dragRef.current && e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setFileDropActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setFileDropActive(false);
+      }}
+      onDrop={(e) => {
+        if (dragRef.current) return;
+        const files = Array.from(e.dataTransfer.files || []);
+        setFileDropActive(false);
+        if (files.length) {
+          e.preventDefault();
+          props.onImportFiles(files, '');
+        }
+      }}
     >
-      {/* Top Workspace Header */}
-      <div className="flex items-center justify-between gap-2 px-3 py-3 border-b border-stone-200/60 dark:border-stone-800/80">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Account header */}
+      <div className="flex items-center gap-2 px-3 pt-3 pb-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           {user?.photoURL ? (
-            <img
-              src={user.photoURL}
-              alt={user.displayName || 'User'}
-              referrerPolicy="no-referrer"
-              className="w-6 h-6 rounded-md object-cover shrink-0"
-            />
+            <img src={user.photoURL} alt="" referrerPolicy="no-referrer" className="w-7 h-7 rounded-full shrink-0" />
           ) : (
-            <div className="w-6 h-6 rounded-md bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-bold flex items-center justify-center shrink-0">
+            <span className="w-7 h-7 rounded-full bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-bold flex items-center justify-center shrink-0">
               F
-            </div>
-          )}
-          <span className="text-sm font-semibold text-stone-900 dark:text-stone-100 truncate">
-            {user?.displayName ? `${user.displayName.split(' ')[0]}'s Folio` : 'Folio'}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              void createPage();
-              onCloseMobile();
-            }}
-            title="New page"
-            aria-label="Create new page"
-            className="w-9 h-9 lg:w-7 lg:h-7 flex items-center justify-center rounded-md text-stone-600 dark:text-stone-300 hover:bg-stone-200/70 dark:hover:bg-stone-800 cursor-pointer"
-          >
-            <FilePlus2 className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onCollapseDesktop}
-            title="Collapse sidebar"
-            aria-label="Collapse sidebar"
-            className="hidden lg:flex w-7 h-7 items-center justify-center rounded-md text-stone-500 hover:bg-stone-200/70 dark:hover:bg-stone-800 cursor-pointer"
-          >
-            <PanelLeftClose className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onCloseMobile}
-            aria-label="Close sidebar"
-            className="lg:hidden w-9 h-9 flex items-center justify-center rounded-md text-stone-500 hover:bg-stone-200/70 dark:hover:bg-stone-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* Primary Quick Actions */}
-      <div className="px-2 py-2 space-y-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            onOpenSearch();
-            onCloseMobile();
-          }}
-          className="w-full flex items-center justify-between gap-2 px-2.5 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/70 transition-colors cursor-pointer"
-        >
-          <span className="flex items-center gap-2.5">
-            <Search className="w-4 h-4 text-stone-500" />
-            <span>Search</span>
-          </span>
-          <span className="hidden lg:inline text-[11px] font-mono text-stone-400">⌘K</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            onOpenReminders();
-            onCloseMobile();
-          }}
-          className="w-full flex items-center justify-between gap-2 px-2.5 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/70 transition-colors cursor-pointer"
-        >
-          <span className="flex items-center gap-2.5">
-            <Bell className="w-4 h-4 text-stone-500" />
-            <span>Reminders</span>
-          </span>
-          {upcomingCount > 0 && (
-            <span className="text-xs font-medium tabular-nums text-amber-600 dark:text-amber-400">
-              {upcomingCount}
             </span>
           )}
-        </button>
-
+          <div className="min-w-0">
+            <div className="text-sm font-semibold truncate">{user?.displayName || 'Folio'}</div>
+            <div className="text-[11px] text-stone-500 truncate flex items-center gap-1">
+              {user && isOnline ? <Cloud className="w-3 h-3" /> : <CloudOff className="w-3 h-3" />}
+              {syncLabel}
+            </div>
+          </div>
+        </div>
         <button
           type="button"
-          onClick={() => {
-            onOpenImport('');
-            onCloseMobile();
-          }}
-          className="w-full flex items-center gap-2.5 px-2.5 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/70 transition-colors cursor-pointer"
+          onClick={props.onCloseMobile}
+          aria-label="Close sidebar"
+          className="lg:hidden p-2 rounded-lg hover:bg-stone-200/70 dark:hover:bg-stone-800"
         >
-          <Upload className="w-4 h-4 text-stone-500" />
-          <span>Import Notes</span>
+          <X className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={props.onCollapseDesktop}
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar (Ctrl+\)"
+          className="hidden lg:inline-flex p-1.5 rounded-lg hover:bg-stone-200/70 dark:hover:bg-stone-800"
+        >
+          <ChevronsLeft className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Scrollable Folders & Page Trees */}
-      <div className="flex-1 overflow-y-auto px-2 py-1 space-y-4">
-        {favoritePages.length > 0 && (
-          <div>
-            <div className="px-2.5 py-1 text-[11px] font-medium text-stone-400 dark:text-stone-500">
-              Favorites
-            </div>
-            <div className="space-y-0.5">
-              {favoritePages.map((fav) => (
-                <button
-                  key={`fav-${fav.id}`}
-                  type="button"
-                  onClick={() => handleSelectPage(fav.id)}
-                  className={`w-full flex items-center gap-2 px-2.5 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-left transition-colors cursor-pointer ${
-                    fav.id === activePageId
-                      ? 'bg-stone-200/80 dark:bg-stone-800 text-stone-900 dark:text-stone-100 font-medium'
-                      : 'text-stone-600 dark:text-stone-300 hover:bg-stone-200/50 dark:hover:bg-stone-800/60'
-                  }`}
-                >
-                  <span className="text-base leading-none shrink-0">{fav.icon || '📄'}</span>
-                  <span className="truncate">{fav.title || 'Untitled'}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+      {/* Quick actions */}
+      <div className="px-2 space-y-0.5">
+        <NavBtn icon={<Search className="w-4 h-4" />} label="Search" hint="Ctrl K" onClick={() => { props.onOpenSearch(); props.onCloseMobile(); }} />
+        <NavBtn icon={<CalendarDays className="w-4 h-4" />} label="Today's journal" onClick={() => { openTodayJournal(); props.onCloseMobile(); }} />
+        <NavBtn
+          icon={<BellRing className="w-4 h-4" />}
+          label="Reminders"
+          badge={upcomingReminders || undefined}
+          onClick={() => { props.onOpenReminders(); props.onCloseMobile(); }}
+        />
+        <NavBtn icon={<FileUp className="w-4 h-4" />} label="Import" onClick={() => { props.onOpenImport(''); props.onCloseMobile(); }} />
+        <NavBtn icon={<Settings className="w-4 h-4" />} label="Settings & backup" onClick={() => { props.onOpenSettings(); props.onCloseMobile(); }} />
+      </div>
+
+      <div className="px-2 pt-2 flex gap-1">
+        <button
+          type="button"
+          onClick={() => newPageIn('')}
+          className="flex-1 h-9 inline-flex items-center justify-center gap-2 rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-sm font-medium hover:opacity-90"
+        >
+          <FilePlus2 className="w-4 h-4" /> New page
+        </button>
+        <button
+          type="button"
+          aria-label="New page from template"
+          title="New page from template"
+          onClick={(e) => setTemplatesAnchor(templatesAnchor ? null : e.currentTarget)}
+          className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800"
+        >
+          <ChevronDown className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Tree */}
+      <div className={`flex-1 overflow-y-auto overscroll-contain px-2 pt-3 pb-4 ${fileDropActive ? 'ring-2 ring-inset ring-blue-500 rounded-lg' : ''}`}>
+        {favorites.length > 0 && (
+          <Section title="Favorites">
+            {favorites.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => openPage(p.id)}
+                className={`w-full flex items-center gap-2 h-8 px-2 rounded-md text-sm text-left ${
+                  p.id === activePageId ? 'bg-stone-200/80 dark:bg-stone-800 font-medium' : 'hover:bg-stone-200/50 dark:hover:bg-stone-800/60'
+                }`}
+              >
+                <span className="w-4 text-center shrink-0">{p.icon || '📄'}</span>
+                <span className="truncate">{p.title || 'Untitled'}</span>
+              </button>
+            ))}
+          </Section>
         )}
 
-        {/* Folders Section (CRUD + ZIP Export + Drag/Drop target) */}
-        <div>
-          <div className="flex items-center justify-between px-2.5 py-1">
-            <span className="text-[11px] font-medium text-stone-400 dark:text-stone-500">
-              Folders
-            </span>
+        <Section
+          title="Folders"
+          dropActive={dropTarget?.key === 'root-folders'}
+          dropProps={sectionDropProps('root-folders', 'root-folders')}
+          action={
             <button
               type="button"
-              aria-label="Create folder"
-              title="Create new folder"
-              onClick={() => {
-                setCreatingFolder(true);
-                setNewFolderDraft('');
-              }}
-              className="w-6 h-6 flex items-center justify-center rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-500 cursor-pointer"
+              aria-label="New folder"
+              title="New folder"
+              onClick={() => setNewFolderParent('')}
+              className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700"
             >
               <FolderPlus className="w-3.5 h-3.5" />
             </button>
-          </div>
-
-          {creatingFolder && (
-            <div className="px-2 pb-1.5 flex items-center gap-1">
-              <input
-                ref={newFolderInputRef}
-                type="text"
-                value={newFolderDraft}
-                maxLength={120}
-                placeholder="Folder name..."
-                onChange={(e) => setNewFolderDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleCreateFolderSubmit();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setCreatingFolder(false);
-                    setNewFolderDraft('');
-                  }
-                }}
-                className="flex-1 min-w-0 px-2 py-1 rounded-md border border-blue-500 bg-white dark:bg-[#191919] text-xs text-stone-900 dark:text-stone-100 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => void handleCreateFolderSubmit()}
-                className="px-2 py-1 rounded-md bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-medium cursor-pointer"
-              >
-                Add
-              </button>
-            </div>
-          )}
-
-          {sortedFolders.length === 0 && !creatingFolder ? (
-            <button
-              type="button"
-              onClick={() => {
-                setCreatingFolder(true);
-                setNewFolderDraft('');
-              }}
-              className="w-full text-left px-2.5 py-1.5 text-xs text-stone-400 hover:text-stone-600 dark:hover:text-stone-300 cursor-pointer"
-            >
-              + Create a folder to organize notes
+          }
+        >
+          {folderRows.length === 0 ? (
+            <button type="button" onClick={() => setNewFolderParent('')} className="w-full text-left px-2 py-1.5 text-xs text-stone-400 hover:text-stone-600">
+              + Create a folder
             </button>
           ) : (
-            <div className="space-y-0.5">
-              {sortedFolders.map((folder) => {
-                const isExpanded = expandedFolderIds.has(folder.id);
-                const folderRootPages = getRootPagesForFolder(folder.id);
-                const totalInFolder = activePages.filter((p) => p.folderId === folder.id).length;
-                const isMenuOpen = menuFolderId === folder.id;
-                const isRenaming = renamingFolderId === folder.id;
-                const isDropTarget = dragOverFolderId === folder.id && draggedPageId !== null;
-
-                return (
-                  <div key={folder.id}>
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => toggleExpandFolder(folder.id)}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        startRenameFolder(folder);
-                      }}
-                      onDragOver={(e) => {
-                        if (draggedPageId || e.dataTransfer.types.includes('text/plain')) {
-                          e.preventDefault();
-                          setDragOverFolderId(folder.id);
-                        }
-                      }}
-                      onDragLeave={() => {
-                        if (dragOverFolderId === folder.id) setDragOverFolderId(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        const droppedId = draggedPageId || e.dataTransfer.getData('text/plain');
-                        setDragOverFolderId(null);
-                        setDraggedPageId(null);
-                        if (droppedId) {
-                          void movePageToFolder(droppedId, folder.id);
-                          setExpandedFolderIds((prev) => new Set(prev).add(folder.id));
-                        }
-                      }}
-                      className={`group relative flex items-center gap-1.5 px-2 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm cursor-pointer transition-colors ${
-                        isDropTarget
-                          ? 'bg-blue-100/80 dark:bg-blue-950/50 text-blue-900 dark:text-blue-100'
-                          : 'text-stone-700 dark:text-stone-200 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
-                      }`}
-                    >
-                      <span className="w-5 h-5 flex items-center justify-center text-stone-400 shrink-0">
-                        {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        )}
-                      </span>
-                      {isExpanded ? (
-                        <FolderOpen className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                      ) : (
-                        <Folder className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                      )}
-
-                      {isRenaming ? (
-                        <input
-                          ref={renameFolderInputRef}
-                          type="text"
-                          value={renameFolderDraft}
-                          maxLength={120}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setRenameFolderDraft(e.target.value)}
-                          onBlur={() => void commitRenameFolder(folder.id)}
-                          onKeyDown={(e) => {
-                            e.stopPropagation();
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void commitRenameFolder(folder.id);
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              setRenamingFolderId(null);
-                            }
-                          }}
-                          className="flex-1 min-w-0 bg-white dark:bg-[#191919] px-1.5 py-0.5 rounded border border-blue-500 text-sm text-stone-900 dark:text-stone-100 focus:outline-none"
-                        />
-                      ) : (
-                        <span className="flex-1 truncate font-medium">{folder.name}</span>
-                      )}
-
-                      {!isRenaming && totalInFolder > 0 && (
-                        <span className="text-[11px] tabular-nums text-stone-400 group-hover:hidden shrink-0">
-                          {totalInFolder}
-                        </span>
-                      )}
-
-                      {!isRenaming && (
-                        <div className="flex items-center gap-0.5 opacity-100 lg:opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                          <button
-                            type="button"
-                            aria-label="Folder actions"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setMenuPageId(null);
-                              setMenuFolderId(isMenuOpen ? null : folder.id);
-                            }}
-                            className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500"
-                          >
-                            <MoreHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Add page to folder"
-                            title="New page in folder"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedFolderIds((prev) => new Set(prev).add(folder.id));
-                              void createPage({ folderId: folder.id });
-                              onCloseMobile();
-                            }}
-                            className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-
-                      {isMenuOpen && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="absolute right-2 top-full mt-1 z-50 w-52 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#252525] shadow-lg p-1 text-xs"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuFolderId(null);
-                              setExpandedFolderIds((prev) => new Set(prev).add(folder.id));
-                              void createPage({ folderId: folder.id });
-                              onCloseMobile();
-                            }}
-                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                          >
-                            <FilePlus2 className="w-3.5 h-3.5" />
-                            <span>New page in folder</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => startRenameFolder(folder)}
-                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span>Rename folder</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuFolderId(null);
-                              void exportFolderAsZip(folder.name, pages, folder.id);
-                            }}
-                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                          >
-                            <ArchiveRestore className="w-3.5 h-3.5" />
-                            <span>Export folder (.zip)</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuFolderId(null);
-                              onOpenImport(folder.id);
-                              onCloseMobile();
-                            }}
-                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
-                          >
-                            <Upload className="w-3.5 h-3.5" />
-                            <span>Import notes here</span>
-                          </button>
-                          <div className="my-1 border-t border-stone-100 dark:border-stone-800" />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuFolderId(null);
-                              setConfirm({ kind: 'folder', folderId: folder.id, title: folder.name });
-                            }}
-                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Delete folder</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {isExpanded && (
-                      <div className="pl-2 space-y-0.5">
-                        {folderRootPages.length === 0 ? (
-                          <div className="pl-7 py-1.5 text-xs text-stone-400">
-                            Empty folder · drag a note here
-                          </div>
-                        ) : (
-                          renderPageRows(folderRootPages, 1)
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            renderRows(folderRows)
           )}
-        </div>
+        </Section>
 
-        {/* Private (Unfiled) Section — also acts as Drop target to unfile */}
-        <div
-          onDragOver={(e) => {
-            if (draggedPageId || e.dataTransfer.types.includes('text/plain')) {
-              e.preventDefault();
-              setDragOverFolderId('__private__');
-            }
-          }}
-          onDragLeave={() => {
-            if (dragOverFolderId === '__private__') setDragOverFolderId(null);
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            const droppedId = draggedPageId || e.dataTransfer.getData('text/plain');
-            setDragOverFolderId(null);
-            setDraggedPageId(null);
-            if (droppedId) {
-              void movePageToFolder(droppedId, '');
-            }
-          }}
-          className={`rounded-lg transition-colors ${
-            dragOverFolderId === '__private__' ? 'bg-blue-50/70 dark:bg-blue-950/30' : ''
-          }`}
-        >
-          <div className="flex items-center justify-between px-2.5 py-1">
-            <span className="text-[11px] font-medium text-stone-400 dark:text-stone-500">
-              Private
-            </span>
-            <button
-              type="button"
-              aria-label="Add root page"
-              onClick={() => {
-                void createPage();
-                onCloseMobile();
-              }}
-              className="w-6 h-6 flex items-center justify-center rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-500 cursor-pointer"
-            >
+        <Section
+          title="Pages"
+          dropActive={dropTarget?.key === 'root-pages'}
+          dropProps={sectionDropProps('root-pages', 'root-pages')}
+          action={
+            <button type="button" aria-label="New page" title="New page" onClick={() => newPageIn('')} className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700">
               <Plus className="w-3.5 h-3.5" />
             </button>
-          </div>
-          <div className="space-y-0.5">
-            {privateRootPages.length === 0 ? (
-              <div className="px-2.5 py-3 text-xs text-stone-400">
-                No unfiled pages. Click + to create one.
-              </div>
-            ) : (
-              renderPageRows(privateRootPages, 0)
-            )}
-          </div>
-        </div>
+          }
+        >
+          {rootPageRows.length === 0 ? <div className="px-2 py-1.5 text-xs text-stone-400">No loose pages</div> : renderRows(rootPageRows)}
+        </Section>
 
-        {/* Secret (password protected) folder */}
-        <div>
+        {/* Secret folder */}
+        <div className="mt-3" {...(secretUnlocked ? sectionDropProps('secret', 'secret') : {})}>
           <div
-            role="button"
-            tabIndex={0}
-            onClick={() => {
-              if (secretUnlocked) setSecretOpen((v) => !v);
-              else {
-                setSecretPrompt((v) => !v);
-                setSecretError(false);
-                setSecretDraft('');
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !secretUnlocked) setSecretPrompt(true);
-            }}
-            className="group w-full flex items-center gap-1.5 px-2 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-700 dark:text-stone-200 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
+            className={`flex items-center gap-1 h-8 px-2 rounded-md text-sm ${dropTarget?.key === 'secret' ? 'bg-blue-500/15 ring-1 ring-blue-500' : 'hover:bg-stone-200/50 dark:hover:bg-stone-800/60'}`}
           >
-            <span className="w-5 h-5 flex items-center justify-center text-stone-400 shrink-0">
-              {secretUnlocked && secretOpen ? (
-                <ChevronDown className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5" />
-              )}
-            </span>
-            {secretUnlocked ? (
-              <Unlock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            ) : (
-              <Lock className="w-4 h-4 text-stone-500 shrink-0" />
-            )}
-            <span className="flex-1 truncate font-medium">Secret</span>
-            {secretUnlocked && (
-              <div className="flex items-center gap-0.5 shrink-0">
-                <button
-                  type="button"
-                  aria-label="New page in Secret"
-                  title="New secret page"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSecretOpen(true);
-                    void createPage({ folderId: SECRET_FOLDER_ID });
-                    onCloseMobile();
-                  }}
-                  className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Lock Secret folder"
-                  title="Lock"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    lockSecret();
-                    setSecretOpen(false);
-                  }}
-                  className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500"
-                >
-                  <Lock className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          {!secretUnlocked && secretPrompt && (
-            <form
-              className="px-2 pb-1.5 pt-0.5 flex items-center gap-1"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitSecret();
-              }}
-            >
-              <input
-                type="password"
-                inputMode="numeric"
-                autoFocus
-                autoComplete="off"
-                value={secretDraft}
-                placeholder={secretError ? 'Wrong password' : 'Password'}
-                aria-label="Secret folder password"
-                onChange={(e) => {
-                  setSecretDraft(e.target.value);
-                  setSecretError(false);
-                }}
-                className={`flex-1 min-w-0 px-2 py-1 rounded-md border bg-white dark:bg-[#191919] text-xs text-stone-900 dark:text-stone-100 focus:outline-none ${
-                  secretError ? 'border-red-500 placeholder:text-red-500' : 'border-blue-500'
-                }`}
-              />
-              <button
-                type="submit"
-                className="px-2 py-1 rounded-md bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-medium cursor-pointer"
-              >
-                Open
-              </button>
-            </form>
-          )}
-
-          {secretUnlocked && secretOpen && (
-            <div className="pl-2 space-y-0.5">
-              {secretRootPages.length === 0 ? (
-                <div className="pl-7 py-1.5 text-xs text-stone-400">Empty · click + to add a secret page</div>
-              ) : (
-                renderPageRows(secretRootPages, 1)
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Trash Toggle */}
-        <div>
-          <button
-            type="button"
-            onClick={() => setShowTrash((v) => !v)}
-            className="w-full flex items-center justify-between px-2.5 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-500 dark:text-stone-400 hover:bg-stone-200/50 dark:hover:bg-stone-800/60 cursor-pointer"
-          >
-            <span className="flex items-center gap-2.5">
-              <Trash2 className="w-4 h-4" />
-              <span>Trash</span>
-            </span>
-            {trashedPages.length > 0 && (
-              <span className="text-xs tabular-nums text-stone-400">{trashedPages.length}</span>
-            )}
-          </button>
-
-          {showTrash && (
-            <div className="mt-1 space-y-1 pl-2 pr-1">
-              {trashedPages.length === 0 ? (
-                <div className="px-2 py-2 text-xs text-stone-400">Trash is empty</div>
-              ) : (
-                <>
-                  <div className="flex items-center justify-between gap-1 px-1 pb-0.5 text-xs">
-                    {trashSelectMode ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSelectedTrashIds(
-                              selectedTrashIds.size === trashedPages.length
-                                ? new Set()
-                                : new Set(trashedPages.map((p) => p.id))
-                            )
-                          }
-                          className="px-1.5 py-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800 cursor-pointer"
-                        >
-                          {selectedTrashIds.size === trashedPages.length ? 'Clear' : 'Select all'}
-                        </button>
-                        <span className="text-stone-400 tabular-nums">{selectedTrashIds.size} selected</span>
-                        <button
-                          type="button"
-                          onClick={exitTrashSelect}
-                          className="px-1.5 py-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800 cursor-pointer"
-                        >
-                          Done
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setTrashSelectMode(true)}
-                        className="ml-auto px-1.5 py-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800 cursor-pointer"
-                      >
-                        Select
-                      </button>
-                    )}
-                  </div>
-
-                  {trashSelectMode && selectedTrashIds.size > 0 && (
-                    <div className="flex gap-1 px-1 pb-1">
-                      <button
-                        type="button"
-                        onClick={() => void restoreSelected()}
-                        className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs bg-stone-200/70 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:bg-stone-300/70 dark:hover:bg-stone-700 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        Restore ({selectedTrashIds.size})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirm({
-                            kind: 'purge',
-                            ids: [...selectedTrashIds],
-                            title:
-                              selectedTrashIds.size === 1
-                                ? trashedPages.find((p) => selectedTrashIds.has(p.id))?.title || 'Untitled'
-                                : `${selectedTrashIds.size} notes`,
-                          })
-                        }
-                        className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 hover:bg-red-200 dark:hover:bg-red-950 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Delete ({selectedTrashIds.size})
-                      </button>
-                    </div>
-                  )}
-
-                  {trashedPages.map((tp) => {
-                    const selected = selectedTrashIds.has(tp.id);
-                    return (
-                      <div
-                        key={tp.id}
-                        onClick={trashSelectMode ? () => toggleTrashSelected(tp.id) : undefined}
-                        className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-xs ${
-                          trashSelectMode ? 'cursor-pointer' : ''
-                        } ${
-                          selected
-                            ? 'bg-stone-200/80 dark:bg-stone-800 border-stone-400 dark:border-stone-600'
-                            : 'bg-white/70 dark:bg-[#191919]/60 border-stone-200/70 dark:border-stone-800'
-                        }`}
-                      >
-                        {trashSelectMode && (
-                          <input
-                            type="checkbox"
-                            checked={selected}
-                            onChange={() => toggleTrashSelected(tp.id)}
-                            onClick={(e) => e.stopPropagation()}
-                            aria-label={`Select ${tp.title || 'Untitled'}`}
-                            className="w-4 h-4 shrink-0 accent-stone-700 cursor-pointer"
-                          />
-                        )}
-                        <span className="truncate flex-1 text-stone-700 dark:text-stone-300">
-                          {tp.icon || '📄'} {tp.title || 'Untitled'}
-                        </span>
-                        {!trashSelectMode && (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              title="Restore"
-                              aria-label="Restore page"
-                              onClick={() => void restorePage(tp.id)}
-                              className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-800 text-stone-600 dark:text-stone-300"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              title="Delete permanently"
-                              aria-label="Delete permanently"
-                              onClick={() =>
-                                setConfirm({ kind: 'purge', ids: [tp.id], title: tp.title || 'Untitled' })
-                              }
-                              className="p-1 rounded hover:bg-red-100 dark:hover:bg-red-950/60 text-red-600 dark:text-red-400"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Bottom Cloud Sync & Account Panel */}
-      <div className="p-3 border-t border-stone-200/80 dark:border-stone-800 space-y-2.5">
-        <PWAInstallButton />
-
-        <div className="flex items-center justify-between gap-2 text-xs text-stone-500 dark:text-stone-400 px-1">
-          <span className="flex items-center gap-1.5 truncate">
-            {syncLabel.icon}
-            <span className="truncate">{syncLabel.text}</span>
-          </span>
-          <button
-            type="button"
-            onClick={() => void exportFolderAsZip('NotesApp-Backup', pages, '')}
-            title="Download all notes as ZIP backup"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-200/70 dark:hover:bg-stone-800 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ArchiveRestore className="w-3.5 h-3.5" />
-            <span>Backup</span>
-          </button>
-        </div>
-
-        {authError && (
-          <p className="text-[11px] text-red-600 dark:text-red-400 px-1 break-words">
-            {authError}
-          </p>
-        )}
-
-        {isCloudMode && user ? (
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <span className="text-xs text-stone-500 dark:text-stone-400 truncate">
-              {user.email || user.displayName}
-            </span>
             <button
               type="button"
-              onClick={() => void signOutUser()}
-              title="Sign out"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-200/70 dark:hover:bg-stone-800 whitespace-nowrap shrink-0 cursor-pointer"
+              className="flex-1 flex items-center gap-2 text-left min-w-0"
+              onClick={() => (secretUnlocked ? toggleFolder(SECRET_FOLDER_ID) : setSecretPrompt(true))}
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign out</span>
+              {secretUnlocked ? <Unlock className="w-3.5 h-3.5 text-stone-400" /> : <Lock className="w-3.5 h-3.5 text-stone-400" />}
+              <span className="truncate">Secret</span>
             </button>
+            {secretUnlocked && (
+              <>
+                <button type="button" title="New secret page" aria-label="New secret page" onClick={() => newPageIn(SECRET_FOLDER_ID)} className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700">
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+                <button type="button" title="Lock" aria-label="Lock secret folder" onClick={lockSecret} className="p-1 rounded hover:bg-stone-200 dark:hover:bg-stone-700">
+                  <Lock className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
           </div>
+          {secretUnlocked && expandedFolders.has(SECRET_FOLDER_ID) && (
+            secretRows.length ? renderRows(secretRows) : <div className="pl-8 py-1 text-xs text-stone-400">Empty — drag pages here</div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => { props.onOpenTrash(); props.onCloseMobile(); }}
+          className="mt-2 w-full flex items-center gap-2 h-8 px-2 rounded-md text-sm text-stone-600 dark:text-stone-300 hover:bg-stone-200/50 dark:hover:bg-stone-800/60"
+        >
+          <Trash2 className="w-4 h-4" /> Trash
+          {pages.some((p) => p.isTrashed) && <span className="ml-auto text-[11px] text-stone-400">{pages.filter((p) => p.isTrashed).length}</span>}
+        </button>
+      </div>
+
+      {/* Footer */}
+      <div className="border-t border-stone-200/80 dark:border-stone-800 p-2 space-y-2 pb-safe">
+        <PWAInstallButton />
+        {user ? (
+          <button type="button" onClick={() => void signOutUser()} className="w-full flex items-center gap-2 h-9 px-2 rounded-md text-sm text-stone-600 dark:text-stone-300 hover:bg-stone-200/50 dark:hover:bg-stone-800/60">
+            <LogOut className="w-4 h-4" /> Sign out
+          </button>
         ) : (
-          <button
-            type="button"
-            onClick={() => void signInWithGoogle()}
-            className="w-full min-h-[40px] flex items-center justify-center gap-2 rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-medium hover:opacity-90 transition-opacity cursor-pointer"
-          >
-            <LogIn className="w-3.5 h-3.5 shrink-0" />
-            <span>Sign in with Google to Sync</span>
+          <button type="button" onClick={() => void signInWithGoogle()} className="w-full flex items-center gap-2 h-9 px-2 rounded-md text-sm font-medium hover:bg-stone-200/50 dark:hover:bg-stone-800/60">
+            <LogIn className="w-4 h-4" /> Sign in to sync
           </button>
         )}
       </div>
-    </aside>
+    </div>
   );
 
   return (
     <>
-      {!isCollapsedDesktop && <div className="hidden lg:block h-full shrink-0">{sidebarContent}</div>}
-
-      {isOpenMobile && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/40 backdrop-blur-xs"
-            onClick={onCloseMobile}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 h-full">{sidebarContent}</div>
+      {/* Desktop */}
+      {!props.isCollapsedDesktop && (
+        <aside className="hidden lg:flex w-72 shrink-0 h-full flex-col border-r border-stone-200/80 dark:border-stone-800 bg-stone-50 dark:bg-[#202020] select-none">
+          {content}
+        </aside>
+      )}
+      {/* Mobile drawer */}
+      {props.isOpenMobile && (
+        <div className="lg:hidden fixed inset-0 z-50 flex">
+          <div className="absolute inset-0 bg-black/40" onClick={props.onCloseMobile} />
+          <aside className="relative w-[86vw] max-w-sm h-full bg-stone-50 dark:bg-[#202020] shadow-2xl select-none pt-[env(safe-area-inset-top)]">
+            {content}
+          </aside>
         </div>
       )}
 
-      {confirm && (
+      {templatesAnchor && (
+        <Popover anchor={templatesAnchor} onClose={() => setTemplatesAnchor(null)} width={250}>
+          {PAGE_TEMPLATES.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                createFromTemplate(t.id);
+                setTemplatesAnchor(null);
+                props.onCloseMobile();
+              }}
+              className="w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left hover:bg-stone-100 dark:hover:bg-stone-800"
+            >
+              <span className="text-lg leading-6">{t.icon}</span>
+              <span className="min-w-0">
+                <span className="block text-sm">{t.label}</span>
+                <span className="block text-[11px] text-stone-500 truncate">{t.description}</span>
+              </span>
+            </button>
+          ))}
+        </Popover>
+      )}
+
+      {menu && menuPage && (
+        <Popover anchor={menu.anchor} onClose={closeMenu} width={220}>
+          <MenuItem icon={<Plus className="w-4 h-4" />} onClick={() => { closeMenu(); newPageIn(model.effFolder(menuPage), menuPage.id); }}>
+            Add sub-page
+          </MenuItem>
+          <MenuItem icon={<Pencil className="w-4 h-4" />} onClick={() => { closeMenu(); setRenaming(menuPage.id); }}>
+            Rename
+          </MenuItem>
+          <MenuItem
+            icon={menuPage.isFavorite ? <StarOff className="w-4 h-4" /> : <Star className="w-4 h-4" />}
+            onClick={() => { closeMenu(); updatePageMeta(menuPage.id, { isFavorite: !menuPage.isFavorite }); }}
+          >
+            {menuPage.isFavorite ? 'Remove from favorites' : 'Add to favorites'}
+          </MenuItem>
+          <MenuItem icon={<Copy className="w-4 h-4" />} onClick={() => { closeMenu(); duplicatePage(menuPage.id); }}>
+            Duplicate
+          </MenuItem>
+          <MenuItem icon={<FolderInput className="w-4 h-4" />} onClick={() => { closeMenu(); setMoveSubject({ kind: 'page', id: menuPage.id }); }}>
+            Move to…
+          </MenuItem>
+          <MenuItem
+            icon={<Download className="w-4 h-4" />}
+            onClick={() => {
+              closeMenu();
+              exportPage(menuPage, 'md', user?.uid ?? null).catch((err) => toast.error(describeError(err)));
+            }}
+          >
+            Export as Markdown
+          </MenuItem>
+          <div className="my-1 h-px bg-stone-100 dark:bg-stone-800" />
+          <MenuItem danger icon={<Trash2 className="w-4 h-4" />} onClick={() => { closeMenu(); trashPage(menuPage.id); }}>
+            Move to Trash
+          </MenuItem>
+        </Popover>
+      )}
+
+      {menu && menuFolder && (
+        <Popover anchor={menu.anchor} onClose={closeMenu} width={220}>
+          <MenuItem icon={<FilePlus2 className="w-4 h-4" />} onClick={() => { closeMenu(); newPageIn(menuFolder.id); }}>
+            New page here
+          </MenuItem>
+          <MenuItem icon={<FolderPlus className="w-4 h-4" />} onClick={() => { closeMenu(); setNewFolderParent(menuFolder.id); }}>
+            New folder inside
+          </MenuItem>
+          <MenuItem icon={<Pencil className="w-4 h-4" />} onClick={() => { closeMenu(); setRenaming(menuFolder.id); }}>
+            Rename
+          </MenuItem>
+          <MenuItem icon={<FolderInput className="w-4 h-4" />} onClick={() => { closeMenu(); setMoveSubject({ kind: 'folder', id: menuFolder.id }); }}>
+            Move to…
+          </MenuItem>
+          <MenuItem icon={<FileUp className="w-4 h-4" />} onClick={() => { closeMenu(); props.onOpenImport(menuFolder.id); }}>
+            Import into folder
+          </MenuItem>
+          <MenuItem
+            icon={<Download className="w-4 h-4" />}
+            onClick={() => {
+              closeMenu();
+              exportFolderAsZip(menuFolder.name, pages.filter((p) => !p.isTrashed), folders, menuFolder.id).catch((err) =>
+                toast.error(describeError(err))
+              );
+            }}
+          >
+            Export folder (.zip)
+          </MenuItem>
+          <div className="my-1 h-px bg-stone-100 dark:bg-stone-800" />
+          <MenuItem danger icon={<Trash2 className="w-4 h-4" />} onClick={() => { closeMenu(); setConfirmFolder(menuFolder); }}>
+            Delete folder
+          </MenuItem>
+        </Popover>
+      )}
+
+      {moveSubject && <MoveDialog subject={moveSubject} onClose={() => setMoveSubject(null)} />}
+
+      {newFolderParent !== null && (
+        <PromptDialog
+          title={newFolderParent ? 'New folder inside' : 'New folder'}
+          label="Folder name"
+          placeholder="e.g. Work"
+          confirmLabel="Create"
+          onClose={() => setNewFolderParent(null)}
+          onSubmit={(name) => {
+            createFolder(name.trim(), newFolderParent || undefined);
+            if (newFolderParent) toggleFolder(newFolderParent, true);
+            setNewFolderParent(null);
+          }}
+        />
+      )}
+
+      {confirmFolder && (
         <ConfirmDialog
-          title={
-            confirm.kind === 'trash'
-              ? 'Move to Trash?'
-              : confirm.kind === 'folder'
-                ? 'Delete folder?'
-                : 'Delete permanently?'
-          }
-          message={
-            confirm.kind === 'trash' ? (
-              <>"{confirm.title}" will be moved to Trash. You can restore it from there.</>
-            ) : confirm.kind === 'folder' ? (
-              <>The folder "{confirm.title}" will be deleted. Notes inside it are kept and moved out of the folder.</>
-            ) : (
-              <>"{confirm.title}" will be deleted forever. This cannot be undone.</>
-            )
-          }
-          confirmLabel={confirm.kind === 'trash' ? 'Move to Trash' : 'Delete'}
-          onCancel={() => setConfirm(null)}
+          title={`Delete “${confirmFolder.name}”?`}
+          message="Only the folder is removed. Its pages and sub-folders move up one level — no notes are deleted."
+          confirmLabel="Delete folder"
+          onCancel={() => setConfirmFolder(null)}
           onConfirm={() => {
-            const c = confirm;
-            setConfirm(null);
-            if (c.kind === 'trash') void trashPage(c.pageId);
-            else if (c.kind === 'folder') void deleteFolder(c.folderId);
-            else {
-              void Promise.all(c.ids.map((id) => deletePagePermanently(id)));
-              exitTrashSelect();
+            deleteFolder(confirmFolder.id);
+            setConfirmFolder(null);
+          }}
+        />
+      )}
+
+      {secretPrompt && (
+        <SecretPrompt
+          onClose={() => setSecretPrompt(false)}
+          onSubmit={(pw) => {
+            if (unlockSecret(pw)) {
+              setSecretPrompt(false);
+              toggleFolder(SECRET_FOLDER_ID, true);
+              return true;
             }
+            return false;
           }}
         />
       )}
     </>
   );
 };
+
+// -----------------------------------------------------------------------------
+
+type RowHandlers = React.MutableRefObject<{
+  openPage: (id: string) => void;
+  toggleFolder: (id: string, on?: boolean) => void;
+  togglePage: (id: string, on?: boolean) => void;
+  newPageIn: (folderId: string, parentId?: string) => void;
+  setMenu: (m: { kind: 'page' | 'folder'; id: string; anchor: HTMLElement } | null) => void;
+  setRenaming: (id: string | null) => void;
+  renamePage: (id: string, title: string) => void;
+  renameFolder: (id: string, name: string) => void;
+  rowDragOver: (e: React.DragEvent, key: string, kind: 'page' | 'folder') => void;
+  rowDrop: (e: React.DragEvent, target: { kind: 'page' | 'folder'; id: string }) => void;
+  dnd: { start: (e: React.DragEvent, item: DragItem) => void; end: () => void };
+  setDropTarget: React.Dispatch<React.SetStateAction<null | { key: string; zone: DropZone }>>;
+}>;
+
+const TreeRow = memo(function TreeRow({
+  row,
+  rowKey,
+  active,
+  renaming,
+  drop,
+  handlers,
+}: {
+  row: Row;
+  rowKey: string;
+  active: boolean;
+  renaming: boolean;
+  drop: DropZone | null;
+  handlers: RowHandlers;
+}) {
+  const isFolder = row.kind === 'folder';
+  const id = isFolder ? row.folder.id : row.page.id;
+  const label = isFolder ? row.folder.name : row.page.title || 'Untitled';
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+
+  const openMenu = (anchor: HTMLElement) => handlers.current.setMenu({ kind: row.kind, id, anchor });
+
+  return (
+    <div
+      draggable={!renaming}
+      onDragStart={(e) => handlers.current.dnd.start(e, { kind: row.kind, id })}
+      onDragEnd={() => handlers.current.dnd.end()}
+      onDragOver={(e) => handlers.current.rowDragOver(e, rowKey, row.kind)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) handlers.current.setDropTarget((cur) => (cur?.key === rowKey ? null : cur));
+      }}
+      onDrop={(e) => handlers.current.rowDrop(e, { kind: row.kind, id })}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        openMenu(menuBtnRef.current || (e.currentTarget as HTMLElement));
+      }}
+      className={`group relative flex items-center h-8 rounded-md text-sm cursor-pointer ${
+        active ? 'bg-stone-200/80 dark:bg-stone-800 font-medium' : 'hover:bg-stone-200/50 dark:hover:bg-stone-800/60'
+      } ${drop === 'inside' ? 'bg-blue-500/15 ring-1 ring-blue-500' : ''}`}
+      style={{ paddingLeft: 4 + row.depth * 14 }}
+      onClick={() => {
+        if (renaming) return;
+        if (isFolder) handlers.current.toggleFolder(id);
+        else handlers.current.openPage(id);
+      }}
+    >
+      {drop === 'before' && <span className="absolute left-2 right-2 -top-px h-0.5 bg-blue-500 rounded" />}
+      {drop === 'after' && <span className="absolute left-2 right-2 -bottom-px h-0.5 bg-blue-500 rounded" />}
+      <button
+        type="button"
+        aria-label={row.expanded ? 'Collapse' : 'Expand'}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isFolder) handlers.current.toggleFolder(id);
+          else handlers.current.togglePage(id);
+        }}
+        className={`w-5 h-6 shrink-0 flex items-center justify-center rounded text-stone-400 hover:bg-stone-300/60 dark:hover:bg-stone-700 ${
+          row.hasChildren || isFolder ? '' : 'invisible'
+        }`}
+      >
+        {row.expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+      </button>
+      <span className="w-5 shrink-0 text-center text-[15px] leading-none">
+        {isFolder ? (
+          row.expanded ? <FolderOpen className="w-4 h-4 inline text-stone-500" /> : <Folder className="w-4 h-4 inline text-stone-500" />
+        ) : (
+          row.page.icon || '📄'
+        )}
+      </span>
+      {renaming ? (
+        <RenameInput
+          initial={isFolder ? row.folder.name : row.page.title}
+          onDone={(value) => {
+            const hs = handlers.current;
+            hs.setRenaming(null);
+            if (value === null) return;
+            if (isFolder) {
+              if (value.trim()) hs.renameFolder(id, value.trim());
+            } else hs.renamePage(id, value);
+          }}
+        />
+      ) : (
+        <span className="flex-1 min-w-0 truncate pl-1.5">{label}</span>
+      )}
+      {isFolder && !renaming && row.count > 0 && (
+        <span className="text-[11px] text-stone-400 pr-1 group-hover:hidden">{row.count}</span>
+      )}
+      {!renaming && (
+        <span className="flex items-center pr-1 lg:opacity-0 lg:group-hover:opacity-100 focus-within:opacity-100">
+          <button
+            ref={menuBtnRef}
+            type="button"
+            aria-label={`Options for ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              openMenu(e.currentTarget);
+            }}
+            className="p-1 rounded text-stone-500 hover:bg-stone-300/60 dark:hover:bg-stone-700"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={isFolder ? `New page in ${label}` : `New sub-page in ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (isFolder) handlers.current.newPageIn(id);
+              else handlers.current.newPageIn('', id);
+            }}
+            className="p-1 rounded text-stone-500 hover:bg-stone-300/60 dark:hover:bg-stone-700"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </span>
+      )}
+    </div>
+  );
+});
+
+const RenameInput: React.FC<{ initial: string; onDone: (value: string | null) => void }> = ({ initial, onDone }) => {
+  const [value, setValue] = useState(initial);
+  const done = useRef(false);
+  const finish = (v: string | null) => {
+    if (done.current) return;
+    done.current = true;
+    onDone(v);
+  };
+  return (
+    <input
+      autoFocus
+      value={value}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => setValue(e.target.value)}
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={() => finish(value)}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') finish(value);
+        if (e.key === 'Escape') finish(null);
+      }}
+      className="flex-1 min-w-0 h-6 mx-1 px-1.5 rounded bg-white dark:bg-stone-900 border border-blue-500 text-sm outline-none"
+    />
+  );
+};
+
+const Section: React.FC<{
+  title: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+  dropActive?: boolean;
+  dropProps?: React.HTMLAttributes<HTMLDivElement>;
+}> = ({ title, action, children, dropActive, dropProps }) => (
+  <div className="mb-3">
+    <div
+      {...dropProps}
+      className={`flex items-center justify-between h-7 px-2 rounded-md text-[11px] font-semibold uppercase tracking-wider text-stone-400 ${
+        dropActive ? 'bg-blue-500/15 ring-1 ring-blue-500 text-blue-600' : ''
+      }`}
+      title={dropProps ? 'Drop here to move to the top level' : undefined}
+    >
+      <span>{title}</span>
+      {action}
+    </div>
+    {children}
+  </div>
+);
+
+const NavBtn: React.FC<{ icon: React.ReactNode; label: string; hint?: string; badge?: number; onClick: () => void }> = ({
+  icon,
+  label,
+  hint,
+  badge,
+  onClick,
+}) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="w-full flex items-center gap-2.5 h-8 px-2 rounded-md text-sm text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/70"
+  >
+    <span className="text-stone-500">{icon}</span>
+    <span className="flex-1 text-left truncate">{label}</span>
+    {badge ? <span className="text-[11px] px-1.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200">{badge}</span> : null}
+    {hint && <span className="hidden lg:inline text-[11px] text-stone-400">{hint}</span>}
+  </button>
+);
+
+const MenuItem: React.FC<{ icon: React.ReactNode; onClick: () => void; children: React.ReactNode; danger?: boolean }> = ({
+  icon,
+  onClick,
+  children,
+  danger,
+}) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className={`w-full flex items-center gap-2.5 px-2 py-2 rounded-lg text-sm text-left ${
+      danger ? 'text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40' : 'hover:bg-stone-100 dark:hover:bg-stone-800'
+    }`}
+  >
+    {icon}
+    {children}
+  </button>
+);
+
+const SecretPrompt: React.FC<{ onClose: () => void; onSubmit: (pw: string) => boolean }> = ({ onClose, onSubmit }) => {
+  const [error, setError] = useState(false);
+  return (
+    <PromptDialog
+      title="Unlock Secret folder"
+      label="Password"
+      type="password"
+      confirmLabel="Unlock"
+      onClose={onClose}
+      onSubmit={(pw) => setError(!onSubmit(pw))}
+      extra={error ? <p className="mt-2 text-xs text-red-600">Wrong password.</p> : null}
+    />
+  );
+};
+

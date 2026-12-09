@@ -10,7 +10,8 @@ import {
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db } from './firebase';
+import { toast } from './toast';
 import { BLUEPRINT_LIMITS, createSafeId } from '../types/workspace';
 
 export type AttachmentKind = 'image' | 'audio' | 'pdf';
@@ -32,6 +33,8 @@ interface LocalIdbRecord {
   blob: Blob;
   createdAtMs: number;
 }
+
+const memoryUrlCache = new Map<string, string>();
 
 const IDB_NAME = 'folio_attachments_db';
 const IDB_STORE = 'attachments';
@@ -190,7 +193,7 @@ export async function saveAttachment(params: {
   }
 
   if (workingBlob.size > BLUEPRINT_LIMITS.MAX_ATTACHMENT_BYTES) {
-    throw new Error('File exceeds the 7 MB offline-sync attachment limit. Please choose a smaller file.');
+    throw new Error('File is larger than 6.5 MB. Please choose a smaller file.');
   }
 
   const attachmentId = createSafeId('att');
@@ -205,26 +208,11 @@ export async function saveAttachment(params: {
   });
 
   const objectUrl = URL.createObjectURL(workingBlob);
+  memoryUrlCache.set(attachmentId, objectUrl);
 
-  if (!uid) {
-    return {
-      attachmentId,
-      fileName,
-      mimeType,
-      fileSize: workingBlob.size,
-      objectUrl,
-    };
+  if (uid) {
+    queueCloudUpload({ uid, pageId, attachmentId, kind, fileName, mimeType }, workingBlob);
   }
-
-  await uploadBlobToFirestore({
-    uid,
-    pageId,
-    attachmentId,
-    kind,
-    fileName,
-    mimeType,
-    blob: workingBlob,
-  });
 
   return {
     attachmentId,
@@ -235,6 +223,86 @@ export async function saveAttachment(params: {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Background cloud upload (never blocks the editor; survives app restarts)
+// ---------------------------------------------------------------------------
+
+interface PendingUpload {
+  uid: string;
+  pageId: string;
+  attachmentId: string;
+  kind: AttachmentKind;
+  fileName: string;
+  mimeType: string;
+}
+
+const PENDING_KEY = 'folio_pending_uploads_v1';
+
+function readPending(): PendingUpload[] {
+  try {
+    const raw = localStorage.getItem(PENDING_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePending(list: PendingUpload[]) {
+  try {
+    if (list.length === 0) localStorage.removeItem(PENDING_KEY);
+    else localStorage.setItem(PENDING_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore
+  }
+}
+
+const inFlightUploads = new Set<string>();
+
+function queueCloudUpload(item: PendingUpload, blob?: Blob) {
+  const list = readPending().filter((p) => p.attachmentId !== item.attachmentId);
+  list.push(item);
+  writePending(list);
+  void runUpload(item, blob);
+}
+
+async function runUpload(item: PendingUpload, inMemoryBlob?: Blob): Promise<void> {
+  if (inFlightUploads.has(item.attachmentId)) return;
+  inFlightUploads.add(item.attachmentId);
+  try {
+    const rec = await getLocalBlobRecord(item.attachmentId);
+    const blob = rec?.blob || inMemoryBlob;
+    if (!blob) {
+      writePending(readPending().filter((p) => p.attachmentId !== item.attachmentId));
+      return;
+    }
+    await uploadBlobToFirestore({
+      uid: item.uid,
+      pageId: item.pageId,
+      attachmentId: item.attachmentId,
+      kind: item.kind,
+      fileName: rec?.fileName || item.fileName,
+      mimeType: rec?.mimeType || item.mimeType,
+      blob,
+      onQueued: () => {
+        writePending(readPending().filter((p) => p.attachmentId !== item.attachmentId));
+      },
+    });
+  } catch (error) {
+    console.warn('Attachment upload failed', error);
+    toast.error(`Couldn't upload "${item.fileName}" to the cloud. It is still saved on this device.`);
+  } finally {
+    inFlightUploads.delete(item.attachmentId);
+  }
+}
+
+/** Re-starts uploads that were interrupted (e.g. the app was closed mid-upload). */
+export function resumePendingUploads(uid: string) {
+  for (const item of readPending()) {
+    if (item.uid === uid) void runUpload(item);
+  }
+}
+
 export async function uploadBlobToFirestore(params: {
   uid: string;
   pageId: string;
@@ -243,6 +311,8 @@ export async function uploadBlobToFirestore(params: {
   fileName: string;
   mimeType: string;
   blob: Blob;
+  /** Called once all writes are queued locally (they survive restarts from then on). */
+  onQueued?: () => void;
 }): Promise<void> {
   const { uid, pageId, attachmentId, kind, fileName, mimeType, blob } = params;
   const base64 = await blobToBase64(blob);
@@ -252,25 +322,29 @@ export async function uploadBlobToFirestore(params: {
   }
   if (chunks.length === 0) chunks.push('');
   if (chunks.length > 20) {
-    throw new Error('Encoded attachment exceeds maximum chunk limit (20 chunks).');
+    throw new Error('File is too large to sync.');
   }
 
-  const attPath = `users/${uid}/attachments/${attachmentId}`;
-  try {
+  // Firestore limits one request to 10 MiB, so write the chunks in several batches.
+  const CHUNKS_PER_BATCH = 8;
+  const commits: Promise<void>[] = [];
+  for (let start = 0; start < chunks.length; start += CHUNKS_PER_BATCH) {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'users', uid, 'attachments', attachmentId), {
-      id: attachmentId,
-      ownerId: uid,
-      pageId,
-      kind,
-      fileName: fileName.slice(0, BLUEPRINT_LIMITS.FILE_NAME_MAX),
-      mimeType: mimeType.slice(0, BLUEPRINT_LIMITS.MIME_TYPE_MAX),
-      size: blob.size,
-      chunkCount: chunks.length,
-      createdAt: serverTimestamp(),
-    });
-
-    chunks.forEach((chunkData, index) => {
+    if (start === 0) {
+      batch.set(doc(db, 'users', uid, 'attachments', attachmentId), {
+        id: attachmentId,
+        ownerId: uid,
+        pageId,
+        kind,
+        fileName: (fileName || 'attachment').slice(0, BLUEPRINT_LIMITS.FILE_NAME_MAX),
+        mimeType: (mimeType || 'application/octet-stream').slice(0, BLUEPRINT_LIMITS.MIME_TYPE_MAX),
+        size: blob.size,
+        chunkCount: chunks.length,
+        createdAt: serverTimestamp(),
+      });
+    }
+    chunks.slice(start, start + CHUNKS_PER_BATCH).forEach((chunkData, offset) => {
+      const index = start + offset;
       const chunkId = `chunk_${index}`;
       batch.set(doc(db, 'users', uid, 'attachments', attachmentId, 'chunks', chunkId), {
         id: chunkId,
@@ -281,14 +355,11 @@ export async function uploadBlobToFirestore(params: {
         createdAt: serverTimestamp(),
       });
     });
-
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, attPath);
+    commits.push(batch.commit());
   }
+  params.onQueued?.();
+  await Promise.all(commits);
 }
-
-const memoryUrlCache = new Map<string, string>();
 
 export async function loadAttachmentUrl(params: {
   uid: string | null;
@@ -349,11 +420,8 @@ export async function loadAttachmentUrl(params: {
     memoryUrlCache.set(attachmentId, url);
     return { url, fileName, mimeType };
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('offline') || msg.includes('unavailable')) {
-      return null;
-    }
-    handleFirestoreError(error, OperationType.GET, attPath);
+    console.warn(`Could not load attachment ${attPath}`, error);
+    return null;
   }
 }
 
@@ -380,10 +448,7 @@ export async function removeAttachment(uid: string | null, attachmentId: string)
     try {
       await deleteDoc(doc(db, 'users', uid, 'attachments', attachmentId));
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (!msg.includes('offline')) {
-        handleFirestoreError(error, OperationType.DELETE, attPath);
-      }
+      console.warn(`Could not delete attachment ${attPath}`, error);
     }
   }
 }

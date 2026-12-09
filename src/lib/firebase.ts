@@ -8,6 +8,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { describeError, toast } from './toast';
 
 // Use the current hosting domain as authDomain so the redirect sign-in flow is
 // same-origin (needed on mobile / installed PWA where third-party storage is blocked).
@@ -50,45 +51,13 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
-
-export function handleFirestoreError(
-  error: unknown,
-  operationType: OperationType,
-  path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+/**
+ * Logs a Firestore failure and tells the user, without throwing. Background sync
+ * errors must never crash the app; the local copy of the note is kept.
+ */
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): void {
+  const code = (error as { code?: string } | null)?.code || '';
+  console.error('Firestore error', { operationType, path, code, error });
+  if (code.includes('unavailable') || code.includes('cancelled')) return;
+  toast.error(describeError(error));
 }
