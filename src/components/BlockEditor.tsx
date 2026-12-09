@@ -146,8 +146,22 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   const uid = user?.uid || null;
 
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
-  const selectAllPendingRef = useRef(false);
-  const [pageSelected, setPageSelected] = useState(false);
+  const selectedRangeRef = useRef<{ start: number; end: number } | null>(null);
+  const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
+  const dragSelectAnchorRef = useRef<number | null>(null);
+
+  const updateSelectionRange = useCallback((range: { start: number; end: number } | null) => {
+    selectedRangeRef.current = range;
+    setSelectedRange(range);
+  }, []);
+
+  useEffect(() => {
+    const handleWindowMouseUp = () => {
+      dragSelectAnchorRef.current = null;
+    };
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    return () => window.removeEventListener('mouseup', handleWindowMouseUp);
+  }, []);
   const [slashState, setSlashState] = useState<{ blockId: string; start: number; query: string } | null>(null);
   const [atState, setAtState] = useState<{ blockId: string; start: number; query: string } | null>(null);
   const [menuBlockId, setMenuBlockId] = useState<string | null>(null);
@@ -604,43 +618,58 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     // entire page rather than only the textarea that currently has focus.
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'a') {
       e.preventDefault();
-      selectAllPendingRef.current = true;
-      setPageSelected(true);
+      updateSelectionRange(blocks.length > 0 ? { start: 0, end: blocks.length - 1 } : null);
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && selectAllPendingRef.current && e.key.toLowerCase() === 'c') {
+    const activeRange = selectedRangeRef.current;
+    if ((e.metaKey || e.ctrlKey) && activeRange && e.key.toLowerCase() === 'c') {
       e.preventDefault();
-      copyTextThroughBrowser(getPageClipboardText(blocks));
+      copyTextThroughBrowser(getPageClipboardText(blocks.slice(activeRange.start, activeRange.end + 1)));
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && selectAllPendingRef.current && e.key.toLowerCase() === 'x') {
+    if ((e.metaKey || e.ctrlKey) && activeRange && e.key.toLowerCase() === 'x') {
       e.preventDefault();
-      copyTextThroughBrowser(getPageClipboardText(blocks));
-      selectAllPendingRef.current = false;
-      setPageSelected(false);
-      blocks.forEach((item) => {
+      const slice = blocks.slice(activeRange.start, activeRange.end + 1);
+      copyTextThroughBrowser(getPageClipboardText(slice));
+      updateSelectionRange(null);
+      slice.forEach((item) => {
         if (item.attachmentId) void removeAttachment(uid, item.attachmentId);
       });
-      const empty = createEmptyBlock('paragraph', '');
-      pendingFocusRef.current = { id: empty.id, caret: 0 };
-      commitBlocks([empty]);
+      const remaining = blocks.filter((_, i) => i < activeRange.start || i > activeRange.end);
+      if (remaining.length === 0) {
+        const empty = createEmptyBlock('paragraph', '');
+        pendingFocusRef.current = { id: empty.id, caret: 0 };
+        commitBlocks([empty]);
+      } else {
+        const focusIdx = Math.min(activeRange.start, remaining.length - 1);
+        pendingFocusRef.current = { id: remaining[focusIdx].id, caret: 0 };
+        commitBlocks(remaining);
+      }
       return;
     }
-    if (e.key === 'Backspace' && selectAllPendingRef.current) {
+    if ((e.key === 'Backspace' || e.key === 'Delete') && activeRange) {
       e.preventDefault();
-      selectAllPendingRef.current = false;
-      setPageSelected(false);
-      blocks.forEach((item) => {
+      const slice = blocks.slice(activeRange.start, activeRange.end + 1);
+      updateSelectionRange(null);
+      slice.forEach((item) => {
         if (item.attachmentId) void removeAttachment(uid, item.attachmentId);
       });
-      const empty = createEmptyBlock('paragraph', '');
-      pendingFocusRef.current = { id: empty.id, caret: 0 };
-      commitBlocks([empty]);
+      const remaining = blocks.filter((_, i) => i < activeRange.start || i > activeRange.end);
+      if (remaining.length === 0) {
+        const empty = createEmptyBlock('paragraph', '');
+        pendingFocusRef.current = { id: empty.id, caret: 0 };
+        commitBlocks([empty]);
+      } else {
+        const focusIdx = Math.min(activeRange.start, remaining.length - 1);
+        pendingFocusRef.current = { id: remaining[focusIdx].id, caret: 0 };
+        commitBlocks(remaining);
+      }
       return;
     }
-    if (e.key !== 'Shift') {
-      selectAllPendingRef.current = false;
-      if (e.key !== 'Control' && e.key !== 'Meta' && e.key !== 'c') setPageSelected(false);
+    if (e.key !== 'Shift' && activeRange) {
+      if (e.key !== 'Control' && e.key !== 'Meta' && e.key !== 'c') {
+        updateSelectionRange(null);
+      }
     }
 
     if (slashState?.blockId === block.id && ['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) {
@@ -788,12 +817,16 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
 
   const copyCode = async (block: BlockItem) => {
     try {
-      await navigator.clipboard.writeText(block.content);
-      setCopiedBlockId(block.id);
-      setTimeout(() => setCopiedBlockId(null), 1500);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(block.content);
+      } else {
+        copyTextThroughBrowser(block.content);
+      }
     } catch {
-      // Clipboard fallback
+      copyTextThroughBrowser(block.content);
     }
+    setCopiedBlockId(block.id);
+    setTimeout(() => setCopiedBlockId(null), 1500);
   };
 
   const toDateTimeLocal = (ms: number): string => {
@@ -853,24 +886,48 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     <div
       className="relative pb-24"
       onClick={() => {
-        selectAllPendingRef.current = false;
-        setPageSelected(false);
+        if (dragSelectAnchorRef.current === null && selectedRangeRef.current) {
+          if (selectedRangeRef.current.start === selectedRangeRef.current.end) {
+            updateSelectionRange(null);
+          }
+        }
       }}
       onCopy={(e) => {
-        if (!selectAllPendingRef.current) return;
+        const range = selectedRangeRef.current;
+        if (!range) return;
         e.preventDefault();
-        e.clipboardData.setData('text/plain', getPageClipboardText(blocks));
+        e.clipboardData.setData(
+          'text/plain',
+          getPageClipboardText(blocks.slice(range.start, range.end + 1))
+        );
       }}
     >
       {blocks.map((block, index) => {
         const indentPx = 0;
         const isDragTarget = dragOverBlockId === block.id && draggedBlockId !== block.id;
+        const isBlockSelected =
+          selectedRange !== null && index >= selectedRange.start && index <= selectedRange.end;
 
         return (
           <div
             key={block.id}
             style={{ paddingLeft: `${indentPx}px` }}
-            className={`group relative flex items-start gap-1 ${pageSelected ? 'rounded-sm bg-blue-500/20' : ''}`}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              dragSelectAnchorRef.current = index;
+              updateSelectionRange(null);
+            }}
+            onMouseEnter={(e) => {
+              if (dragSelectAnchorRef.current === null || e.buttons !== 1) return;
+              if (index !== dragSelectAnchorRef.current) {
+                window.getSelection()?.removeAllRanges();
+                updateSelectionRange({
+                  start: Math.min(dragSelectAnchorRef.current, index),
+                  end: Math.max(dragSelectAnchorRef.current, index),
+                });
+              }
+            }}
+            className={`group relative flex items-start gap-1 ${isBlockSelected ? 'rounded-sm bg-blue-500/20' : ''}`}
           >
             {/* Desktop Notion Left Gutter Controls (+, Reminder bell, Drag/Menu handle) */}
             <div className="hidden">

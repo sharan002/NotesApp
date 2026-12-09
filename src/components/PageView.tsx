@@ -93,7 +93,7 @@ export const PageView: React.FC<PageViewProps> = ({ page }) => {
       : 'Local draft';
 
   return (
-    <div className={`flex-1 overflow-y-auto ${fontClass}`}>
+    <div data-page-scroll="true" className={`flex-1 overflow-y-auto ${fontClass}`}>
       {/* Page Cover Banner */}
       {page.cover && (
         <div className="group relative h-36 sm:h-48 w-full overflow-hidden bg-stone-200 dark:bg-stone-800">

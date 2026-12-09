@@ -142,11 +142,15 @@ export async function buildFolderZipArchive(
 
   const writeBranch = (parentId: string, container: JSZip, depth: number) => {
     if (depth > 15) return;
-    const items = (childrenByParent.get(parentId) || []).sort((a, b) => a.order - b.order);
+    const items = [...(childrenByParent.get(parentId) || [])].sort(
+      (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0)
+    );
+    const padWidth = Math.max(2, String(items.length).length);
     const usedNames = new Set<string>();
 
-    for (const page of items) {
-      const base = sanitizeFileSegment(page.title || 'Untitled');
+    items.forEach((page, idx) => {
+      const orderPrefix = String(idx + 1).padStart(padWidth, '0');
+      const base = `${orderPrefix} - ${sanitizeFileSegment(page.title || 'Untitled')}`;
       let uniqueBase = base;
       let counter = 2;
       while (usedNames.has(uniqueBase.toLowerCase())) {
@@ -163,7 +167,7 @@ export async function buildFolderZipArchive(
         const subFolder = container.folder(uniqueBase) || container;
         writeBranch(page.id, subFolder, depth + 1);
       }
-    }
+    });
   };
 
   writeBranch('', rootZip, 0);

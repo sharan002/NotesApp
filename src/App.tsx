@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BellRing, Cloud, UploadCloud, X } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ImportNotesModal } from './components/ImportNotesModal';
@@ -8,14 +8,17 @@ import { EmptyWorkspaceState, PageView } from './components/PageView';
 import { RemindersModal } from './components/RemindersModal';
 import { SearchModal } from './components/SearchModal';
 import { Sidebar } from './components/Sidebar';
+import { TabBar } from './components/TabBar';
 import { TopBar } from './components/TopBar';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
+import { type BlockItem } from './types/workspace';
 
 const WorkspaceShell: React.FC = () => {
   const {
     authReady,
     user,
     isCloudMode,
+    pages,
     pagesLoading,
     activePage,
     hasLocalDraftsToImport,
@@ -25,6 +28,8 @@ const WorkspaceShell: React.FC = () => {
     dueReminderBanner,
     dismissDueReminderBanner,
     snoozeBlockReminder,
+    createPage,
+    updatePageContent,
     setActivePageId,
     activePageId,
   } = useWorkspace();
@@ -35,6 +40,123 @@ const WorkspaceShell: React.FC = () => {
   const [importOpen, setImportOpen] = useState(false);
   const [importFolderId, setImportFolderId] = useState('');
   const [remindersOpen, setRemindersOpen] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  // ---- Multi-note Tab Bar & Scroll Preservation ----
+  const [openTabIds, setOpenTabIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('folio.openTabs');
+      return saved ? (JSON.parse(saved) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const scrollPositionsRef = useRef<Record<string, number>>({});
+  const prevActivePageIdRef = useRef<string | null>(null);
+
+  // Keep openTabIds synced with activePageId & non-trashed pages
+  useEffect(() => {
+    if (!activePageId) return;
+    setOpenTabIds((prev) => (prev.includes(activePageId) ? prev : [...prev, activePageId]));
+  }, [activePageId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('folio.openTabs', JSON.stringify(openTabIds));
+    } catch {
+      // ignore storage errors
+    }
+  }, [openTabIds]);
+
+  const openTabs = useMemo(() => {
+    const pageMap = new Map(pages.filter((p) => !p.isTrashed).map((p) => [p.id, p]));
+    return openTabIds.map((id) => pageMap.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
+  }, [openTabIds, pages]);
+
+  const saveCurrentScroll = useCallback(() => {
+    const currentId = prevActivePageIdRef.current;
+    if (!currentId) return;
+    const el = document.querySelector<HTMLElement>('[data-page-scroll="true"]');
+    if (el) {
+      scrollPositionsRef.current[currentId] = el.scrollTop;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prevActivePageIdRef.current && prevActivePageIdRef.current !== activePageId) {
+      // Scroll was saved before switch; restore new page's scroll
+      const el = document.querySelector<HTMLElement>('[data-page-scroll="true"]');
+      if (el && activePageId) {
+        el.scrollTop = scrollPositionsRef.current[activePageId] ?? 0;
+      }
+    }
+    prevActivePageIdRef.current = activePageId;
+  }, [activePageId]);
+
+  const handleSelectTab = useCallback(
+    (pageId: string) => {
+      if (pageId === activePageId) return;
+      saveCurrentScroll();
+      setActivePageId(pageId);
+    },
+    [activePageId, saveCurrentScroll, setActivePageId]
+  );
+
+  const handleCloseTab = useCallback(
+    (pageId: string) => {
+      setOpenTabIds((prev) => {
+        const idx = prev.indexOf(pageId);
+        const next = prev.filter((id) => id !== pageId);
+        if (pageId === activePageId) {
+          const fallbackId = next[Math.min(idx, next.length - 1)] ?? null;
+          saveCurrentScroll();
+          setActivePageId(fallbackId);
+        }
+        return next;
+      });
+    },
+    [activePageId, saveCurrentScroll, setActivePageId]
+  );
+
+  const handleNewTab = useCallback(async () => {
+    saveCurrentScroll();
+    await createPage({ title: 'Untitled' });
+  }, [createPage, saveCurrentScroll]);
+
+  // ---- Drag-and-Drop .txt / .md Import ----
+  const handleFileDrop = useCallback(
+    async (e: React.DragEvent<HTMLElement>) => {
+      e.preventDefault();
+      setIsDraggingFiles(false);
+      const files = Array.from(e.dataTransfer.files).filter((f) =>
+        /\.(txt|md|markdown)$/i.test(f.name)
+      );
+      if (files.length === 0) return;
+
+      for (const file of files) {
+        const text = await file.text();
+        const title = file.name.replace(/\.(txt|md|markdown)$/i, '') || 'Imported Note';
+        const createdId = await createPage({ title });
+        if (createdId) {
+          const lines = text.replace(/\r\n/g, '\n').split('\n');
+          const blocks: BlockItem[] = (lines.length > 0 ? lines : ['']).map((line) => ({
+            id: crypto.randomUUID(),
+            type: 'paragraph',
+            content: line,
+            checked: false,
+            indent: 0,
+            language: 'typescript',
+            details: '',
+            calloutIcon: '💡',
+            color: 'default',
+            isOpen: false,
+          }));
+          updatePageContent(createdId, { title, blocks });
+        }
+      }
+    },
+    [createPage, updatePageContent]
+  );
 
 
   // ---- Back-button support (mobile/PWA) ----
@@ -149,12 +271,42 @@ const WorkspaceShell: React.FC = () => {
         onOpenReminders={() => setRemindersOpen(true)}
       />
 
-      <main className="flex-1 min-w-0 flex flex-col h-full relative">
+      <main
+        className="flex-1 min-w-0 flex flex-col h-full relative"
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault();
+            setIsDraggingFiles(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+            setIsDraggingFiles(false);
+          }
+        }}
+        onDrop={(e) => void handleFileDrop(e)}
+      >
         <TopBar
           isCollapsedDesktop={desktopSidebarCollapsed}
           onExpandDesktop={() => setDesktopSidebarCollapsed(false)}
           onOpenMobileMenu={() => setMobileSidebarOpen(true)}
         />
+        <TabBar
+          openTabs={openTabs}
+          activePageId={activePageId}
+          onSelectTab={handleSelectTab}
+          onCloseTab={handleCloseTab}
+          onNewTab={() => void handleNewTab()}
+        />
+
+        {isDraggingFiles && (
+          <div className="absolute inset-0 z-50 bg-blue-500/10 backdrop-blur-[1px] border-2 border-dashed border-blue-500 rounded-lg m-2 flex items-center justify-center pointer-events-none">
+            <div className="px-5 py-3 rounded-xl bg-white dark:bg-stone-900 shadow-lg border border-stone-200 dark:border-stone-700 text-sm font-medium text-stone-800 dark:text-stone-100 flex items-center gap-2">
+              <UploadCloud className="w-4 h-4 text-blue-500" />
+              <span>Drop .txt or .md files to import as notes</span>
+            </div>
+          </div>
+        )}
 
         {/* Due Diary Block Reminder Foreground Banner */}
         {dueReminderBanner && (

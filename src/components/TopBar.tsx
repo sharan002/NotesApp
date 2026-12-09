@@ -19,12 +19,31 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { pageToText } from '../lib/plainText';
 import { type FontStyle, type PageDoc } from '../types/workspace';
 
 interface TopBarProps {
   isCollapsedDesktop: boolean;
   onExpandDesktop: () => void;
   onOpenMobileMenu: () => void;
+}
+
+function downloadBlob(content: string, filename: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function exportPageAsText(page: PageDoc) {
+  const title = page.title || 'Untitled';
+  const body = pageToText(page.blocks);
+  const content = body ? `${title}\n\n${body}` : title;
+  const slug = (page.title || 'untitled').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  downloadBlob(content, `${slug}.txt`, 'text/plain;charset=utf-8');
 }
 
 function exportPageAsMarkdown(page: PageDoc) {
@@ -94,13 +113,8 @@ function exportPageAsMarkdown(page: PageDoc) {
     }
   }
 
-  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${(page.title || 'untitled').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`;
-  a.click();
-  URL.revokeObjectURL(url);
+  const slug = (page.title || 'untitled').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  downloadBlob(lines.join('\n'), `${slug}.md`, 'text/markdown;charset=utf-8');
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -483,7 +497,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                     className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Export as Markdown</span>
+                    <span>Export as Markdown (.md)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      exportPageAsText(activePage);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export as Plain Text (.txt)</span>
                   </button>
 
                   <button

@@ -1335,6 +1335,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {syncLabel.icon}
             <span className="truncate">{syncLabel.text}</span>
           </span>
+          <button
+            type="button"
+            onClick={() => void exportFolderAsZip('NotesApp-Backup', pages, '')}
+            title="Download all notes as ZIP backup"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-200/70 dark:hover:bg-stone-800 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ArchiveRestore className="w-3.5 h-3.5" />
+            <span>Backup</span>
+          </button>
         </div>
 
         {authError && (
