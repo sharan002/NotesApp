@@ -11,7 +11,8 @@ import {
   parseMarkdownOrTextToBlocks,
 } from '../src/lib/folderZipIO.ts';
 import { stableNotificationNumericId } from '../src/lib/reminderNotifier.ts';
-import { buildStarterPages, PAGE_TEMPLATES } from '../src/lib/starterPages.ts';
+import { pageToText, textToPage } from '../src/lib/plainText.ts';
+import { buildStarterPages } from '../src/lib/starterPages.ts';
 import {
   BLUEPRINT_LIMITS,
   createEmptyBlock,
@@ -132,7 +133,7 @@ test('3. All Notion block types and attachment blocks sanitize cleanly without e
   assert.equal(pdfBlock.mimeType, 'application/pdf');
 });
 
-test('4. Starter pages and templates produce valid blueprint-compliant documents', () => {
+test('4. Starter pages produce valid blueprint-compliant documents', () => {
   const starters = buildStarterPages('owner_uid_123');
   assert.equal(starters.length, 3);
   for (const p of starters) {
@@ -140,7 +141,6 @@ test('4. Starter pages and templates produce valid blueprint-compliant documents
     const clean = sanitizePageFields(p);
     assert.ok(clean.blocks.length > 0);
   }
-  assert.ok(PAGE_TEMPLATES.length >= 4);
 });
 
 test('5. Dirty Dozen security spec cases are rejected by blueprint and Firestore rules invariants', () => {
@@ -359,5 +359,12 @@ test('9. Block reminder fields sanitize cleanly and markdown/text parser preserv
   assert.equal(parsed.blocks[3].type, 'quote');
   assert.equal(parsed.blocks[4].type, 'divider');
   assert.equal(parsed.blocks[5].type, 'code');
+});
+
+test('10. PlainEditor text round-trips cleanly', () => {
+  const sample = '# Plan\n- [ ] Ship update\nPlain text note';
+  const blocks = textToPage(sample);
+  assert.equal(pageToText(blocks), sample);
+  assert.equal(sanitizePageFields({ blocks }).blocks.length, blocks.length);
 });
 

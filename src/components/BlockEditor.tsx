@@ -44,8 +44,9 @@ import {
   type BlockItem,
   type BlockType,
 } from '../types/workspace';
+import { expandPlainBlocksIfNeeded } from '../lib/plainText';
 import { AttachmentBlock } from './AttachmentBlock';
-import { SLASH_OPTIONS, SlashMenu } from './SlashMenu';
+import { SLASH_OPTIONS, SlashMenu, filterSlashOptions } from './SlashMenu';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AtMenu, type AtInsertion } from './AtMenu';
 
@@ -91,18 +92,63 @@ function normalizeUrl(rawUrl?: string): string {
   return `https://${trimmed}`;
 }
 
+function getPageClipboardText(blocks: BlockItem[]): string {
+  return blocks.map((block, index) => {
+    if (block.type === 'divider') return '---';
+    if (block.type === 'page') return block.content || 'Subpage';
+    if (block.type === 'todo') return `${block.checked ? '☑' : '☐'} ${block.content}`;
+    if (block.type === 'bullet') return `• ${block.content}`;
+    if (block.type === 'numbered') return `${index + 1}. ${block.content}`;
+    if (block.type === 'table' && block.tableRows) {
+      return block.tableRows.map((row) => row.cells.join('\t')).join('\n');
+    }
+    return block.content;
+  }).join('\n');
+}
+
+function copyTextThroughBrowser(text: string): void {
+  const previousFocus = document.activeElement as HTMLTextAreaElement | HTMLInputElement | null;
+  const previousStart = previousFocus && 'selectionStart' in previousFocus ? previousFocus.selectionStart : null;
+  const previousEnd = previousFocus && 'selectionEnd' in previousFocus ? previousFocus.selectionEnd : null;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.setAttribute('readonly', '');
+  field.setAttribute('aria-hidden', 'true');
+  Object.assign(field.style, { position: 'fixed', left: '-10000px', top: '0', opacity: '0' });
+  field.addEventListener('copy', (event) => {
+    event.preventDefault();
+    event.clipboardData?.setData('text/plain', text);
+  });
+  document.body.appendChild(field);
+  field.focus();
+  field.select();
+  const copied = document.execCommand('copy');
+  field.remove();
+  if (previousFocus?.isConnected) {
+    previousFocus.focus();
+    if (previousStart !== null && previousEnd !== null) {
+      previousFocus.setSelectionRange(previousStart, previousEnd);
+    }
+  }
+  if (!copied && navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).catch(() => undefined);
+  }
+}
+
 export const BlockEditor: React.FC<BlockEditorProps> = ({
   pageId,
-  blocks,
+  blocks: rawBlocks,
   onChange,
   registerFocusFirst,
 }) => {
+  const blocks = useMemo(() => expandPlainBlocksIfNeeded(rawBlocks), [rawBlocks]);
   const { user, pages, activePage, createPage, setActivePageId, setBlockReminder } = useWorkspace();
   const uid = user?.uid || null;
 
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
-  const [slashBlockId, setSlashBlockId] = useState<string | null>(null);
-  const [slashQuery, setSlashQuery] = useState('');
+  const selectAllPendingRef = useRef(false);
+  const [pageSelected, setPageSelected] = useState(false);
+  const [slashState, setSlashState] = useState<{ blockId: string; start: number; query: string } | null>(null);
   const [atState, setAtState] = useState<{ blockId: string; start: number; query: string } | null>(null);
   const [menuBlockId, setMenuBlockId] = useState<string | null>(null);
   const [calloutPickerBlockId, setCalloutPickerBlockId] = useState<string | null>(null);
@@ -123,7 +169,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   useEffect(() => {
     undoStackRef.current = [];
     redoStackRef.current = [];
-    setSlashBlockId(null);
+    setSlashState(null);
     setAtState(null);
     setMenuBlockId(null);
     setCalloutPickerBlockId(null);
@@ -302,11 +348,68 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     if (idx === -1) return;
 
     const current = blocks[idx];
-    const cleanedContent =
-      slashBlockId === blockId && current.content.startsWith('/') ? '' : current.content;
+    const activeSlash = slashState?.blockId === blockId ? slashState : null;
+    const isMidBlockSlash = activeSlash !== null && activeSlash.start > 0;
 
-    setSlashBlockId(null);
+    setSlashState(null);
     setMenuBlockId(null);
+
+    if (isMidBlockSlash) {
+      const slashEnd = activeSlash.start + 1 + activeSlash.query.length;
+      const beforeSlash = current.content.slice(0, activeSlash.start).replace(/[ \t]+$/, '');
+      const afterSlash = current.content.slice(slashEnd).replace(/^[ \t]+/, '');
+      const remainingContent = [beforeSlash, afterSlash].filter(Boolean).join(' ');
+      const updatedCurrent: BlockItem = { ...current, content: remainingContent };
+
+      if (newType === 'page') {
+        const newChildId = await createPage({
+          parentId: pageId,
+          title: 'Untitled subpage',
+          icon: '📄',
+          navigate: false,
+        });
+        const pageBlock: BlockItem = {
+          ...createEmptyBlock('page', 'Untitled subpage'),
+          refPageId: newChildId,
+        };
+        const next = blocks.map((b) => (b.id === blockId ? updatedCurrent : b));
+        next.splice(idx + 1, 0, pageBlock);
+        if (idx === blocks.length - 1) {
+          next.push(createEmptyBlock('paragraph', ''));
+        }
+        commitBlocks(next);
+        return;
+      }
+
+      if (newType === 'divider') {
+        const divBlock = createEmptyBlock('divider', '');
+        const nextPara = createEmptyBlock('paragraph', '');
+        const next = blocks.map((b) => (b.id === blockId ? updatedCurrent : b));
+        next.splice(idx + 1, 0, divBlock, nextPara);
+        pendingFocusRef.current = { id: nextPara.id, caret: 0 };
+        commitBlocks(next);
+        return;
+      }
+
+      const newBlock: BlockItem = {
+        ...createEmptyBlock(newType, ''),
+        indent: current.indent,
+        language: newType === 'code' ? 'typescript' : '',
+        calloutIcon: newType === 'callout' ? '💡' : '',
+      };
+      const next = blocks.map((b) => (b.id === blockId ? updatedCurrent : b));
+      next.splice(idx + 1, 0, newBlock);
+      if (['image', 'audio', 'pdf', 'table', 'toc', 'bookmark'].includes(newType) && idx === blocks.length - 1) {
+        next.push(createEmptyBlock('paragraph', ''));
+      }
+      pendingFocusRef.current = { id: newBlock.id, caret: 0 };
+      commitBlocks(next);
+      return;
+    }
+
+    const cleanedContent = activeSlash
+      ? current.content.slice(1 + activeSlash.query.length).trimStart()
+      : current.content;
 
     // Special: /page creates a real nested child page inside current page!
     if (newType === 'page') {
@@ -372,26 +475,35 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     pendingFocusRef.current = { id: blockId, caret: end + marker.length * 2 };
   };
 
+  const handleBlockBlur = (blockId: string, e: React.FocusEvent<HTMLTextAreaElement>) => {
+    const container = e.currentTarget.closest('.relative');
+    if (!container?.contains(e.relatedTarget as Node | null)) {
+      setSlashState((cur) => (cur?.blockId === blockId ? null : cur));
+      setAtState((cur) => (cur?.blockId === blockId ? null : cur));
+    }
+  };
+
   const handleContentChange = (block: BlockItem, index: number, rawVal: string) => {
     const val = rawVal.slice(0, BLUEPRINT_LIMITS.BLOCK_CONTENT_MAX);
 
-    // "@" mention menu: date/time shortcuts (start of block or after whitespace)
+    // "@" mention menu and "/" slash command menu (start of block or after whitespace)
     if (block.type !== 'code') {
       const caret = inputRefs.current.get(block.id)?.selectionStart ?? val.length;
-      const m = /(^|\s)@([^\s@]{0,20})$/.exec(val.slice(0, caret));
-      if (m) {
-        setAtState({ blockId: block.id, start: caret - m[2].length - 1, query: m[2] });
-      } else if (atState?.blockId === block.id) {
-        setAtState(null);
-      }
-    }
+      const beforeCaret = val.slice(0, caret);
+      const atMatch = /(^|\s)@([^\s@]{0,20})$/.exec(beforeCaret);
+      const rawSlash = /(^|\s)\/([^/\n]{0,24})$/.exec(beforeCaret);
+      const slashMatch = rawSlash && filterSlashOptions(rawSlash[2]).length > 0 ? rawSlash : null;
 
-    if (val.startsWith('/') && block.type !== 'code') {
-      setSlashBlockId(block.id);
-      setSlashQuery(val.slice(1));
-    } else if (slashBlockId === block.id) {
-      setSlashBlockId(null);
-      setSlashQuery('');
+      if (atMatch && (!slashMatch || atMatch.index >= slashMatch.index)) {
+        setAtState({ blockId: block.id, start: caret - atMatch[2].length - 1, query: atMatch[2] });
+        setSlashState((cur) => (cur?.blockId === block.id ? null : cur));
+      } else if (slashMatch) {
+        setSlashState({ blockId: block.id, start: caret - slashMatch[2].length - 1, query: slashMatch[2] });
+        setAtState((cur) => (cur?.blockId === block.id ? null : cur));
+      } else {
+        if (atState?.blockId === block.id) setAtState(null);
+        if (slashState?.blockId === block.id) setSlashState(null);
+      }
     }
 
     if (block.type === 'paragraph') {
@@ -488,7 +600,50 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     const selStart = el.selectionStart ?? 0;
     const selEnd = el.selectionEnd ?? 0;
 
-    if (slashBlockId === block.id && ['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(e.key)) {
+    // The editor is presented as one page, so Ctrl/Cmd+A applies to the
+    // entire page rather than only the textarea that currently has focus.
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      selectAllPendingRef.current = true;
+      setPageSelected(true);
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && selectAllPendingRef.current && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      copyTextThroughBrowser(getPageClipboardText(blocks));
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && selectAllPendingRef.current && e.key.toLowerCase() === 'x') {
+      e.preventDefault();
+      copyTextThroughBrowser(getPageClipboardText(blocks));
+      selectAllPendingRef.current = false;
+      setPageSelected(false);
+      blocks.forEach((item) => {
+        if (item.attachmentId) void removeAttachment(uid, item.attachmentId);
+      });
+      const empty = createEmptyBlock('paragraph', '');
+      pendingFocusRef.current = { id: empty.id, caret: 0 };
+      commitBlocks([empty]);
+      return;
+    }
+    if (e.key === 'Backspace' && selectAllPendingRef.current) {
+      e.preventDefault();
+      selectAllPendingRef.current = false;
+      setPageSelected(false);
+      blocks.forEach((item) => {
+        if (item.attachmentId) void removeAttachment(uid, item.attachmentId);
+      });
+      const empty = createEmptyBlock('paragraph', '');
+      pendingFocusRef.current = { id: empty.id, caret: 0 };
+      commitBlocks([empty]);
+      return;
+    }
+    if (e.key !== 'Shift') {
+      selectAllPendingRef.current = false;
+      if (e.key !== 'Control' && e.key !== 'Meta' && e.key !== 'c') setPageSelected(false);
+    }
+
+    if (slashState?.blockId === block.id && ['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) {
       return;
     }
     if (atState?.blockId === block.id && ['ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab'].includes(e.key)) {
@@ -695,50 +850,30 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   );
 
   return (
-    <div className="relative space-y-1 pb-24">
+    <div
+      className="relative pb-24"
+      onClick={() => {
+        selectAllPendingRef.current = false;
+        setPageSelected(false);
+      }}
+      onCopy={(e) => {
+        if (!selectAllPendingRef.current) return;
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', getPageClipboardText(blocks));
+      }}
+    >
       {blocks.map((block, index) => {
-        const indentPx = block.indent * 24;
+        const indentPx = 0;
         const isDragTarget = dragOverBlockId === block.id && draggedBlockId !== block.id;
 
         return (
           <div
             key={block.id}
-            draggable
-            onDragStart={(e) => {
-              setDraggedBlockId(block.id);
-              e.dataTransfer.effectAllowed = 'move';
-            }}
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (draggedBlockId && draggedBlockId !== block.id) {
-                setDragOverBlockId(block.id);
-              }
-            }}
-            onDragLeave={() => {
-              if (dragOverBlockId === block.id) setDragOverBlockId(null);
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              if (draggedBlockId) {
-                const from = blocks.findIndex((b) => b.id === draggedBlockId);
-                if (from !== -1 && from !== index) {
-                  moveBlock(from, index);
-                }
-              }
-              setDraggedBlockId(null);
-              setDragOverBlockId(null);
-            }}
-            onDragEnd={() => {
-              setDraggedBlockId(null);
-              setDragOverBlockId(null);
-            }}
             style={{ paddingLeft: `${indentPx}px` }}
-            className={`group relative flex items-start gap-1 rounded-lg transition-colors ${
-              isDragTarget ? 'border-t-2 border-blue-500 pt-0.5' : ''
-            }`}
+            className={`group relative flex items-start gap-1 ${pageSelected ? 'rounded-sm bg-blue-500/20' : ''}`}
           >
             {/* Desktop Notion Left Gutter Controls (+, Reminder bell, Drag/Menu handle) */}
-            <div className="hidden lg:flex items-center gap-0.5 -ml-20 mr-2 pt-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+            <div className="hidden">
               <button
                 type="button"
                 title="Add block below"
@@ -1155,6 +1290,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                     value={block.content}
                     placeholder="Write code snippet..."
                     onFocus={() => setFocusedBlockId(block.id)}
+                    onBlur={(e) => handleBlockBlur(block.id, e)}
                     onChange={(e) => handleContentChange(block, index, e.target.value)}
                     onKeyDown={(e) => handleKeyDown(e, block, index)}
                     className="w-full resize-none bg-transparent px-4 py-3 font-mono text-[13px] leading-relaxed text-stone-800 dark:text-stone-200 focus:outline-none placeholder:text-stone-400"
@@ -1202,6 +1338,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                     value={block.content}
                     placeholder="Write a callout note..."
                     onFocus={() => setFocusedBlockId(block.id)}
+                    onBlur={(e) => handleBlockBlur(block.id, e)}
                     onChange={(e) => handleContentChange(block, index, e.target.value)}
                     onKeyDown={(e) => handleKeyDown(e, block, index)}
                     className="flex-1 resize-none bg-transparent text-[15px] leading-relaxed text-stone-800 dark:text-stone-200 focus:outline-none placeholder:text-stone-400"
@@ -1224,6 +1361,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                     value={block.content}
                     placeholder="Quote..."
                     onFocus={() => setFocusedBlockId(block.id)}
+                    onBlur={(e) => handleBlockBlur(block.id, e)}
                     onChange={(e) => handleContentChange(block, index, e.target.value)}
                     onKeyDown={(e) => handleKeyDown(e, block, index)}
                     className="flex-1 resize-none bg-transparent text-[15px] italic leading-relaxed text-stone-700 dark:text-stone-300 focus:outline-none placeholder:text-stone-400"
@@ -1330,6 +1468,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                         : ''
                     }
                     onFocus={() => setFocusedBlockId(block.id)}
+                    onBlur={(e) => handleBlockBlur(block.id, e)}
                     onPaste={(e) => void handlePasteMedia(e, index)}
                     onChange={(e) => handleContentChange(block, index, e.target.value)}
                     onKeyDown={(e) => handleKeyDown(e, block, index)}
@@ -1377,14 +1516,11 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
               )}
 
               {/* Slash Command Menu */}
-              {slashBlockId === block.id && (
+              {slashState?.blockId === block.id && (
                 <SlashMenu
-                  query={slashQuery}
+                  query={slashState.query}
                   onSelect={(type) => void turnBlockInto(block.id, type)}
-                  onClose={() => {
-                    setSlashBlockId(null);
-                    setSlashQuery('');
-                  }}
+                  onClose={() => setSlashState(null)}
                 />
               )}
             </div>
@@ -1407,7 +1543,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
 
       {/* Mobile Touch Formatting Toolbar */}
       {focusedBlock && focusedBlockIndex !== -1 && (
-        <div className="lg:hidden fixed bottom-16 left-0 right-0 z-30 border-t border-stone-200 dark:border-stone-800 bg-white/95 dark:bg-[#202020]/95 backdrop-blur-md px-2 py-1 flex items-center gap-1 overflow-x-auto">
+        <div className="hidden">
           <button
             type="button"
             onMouseDown={(e) => {

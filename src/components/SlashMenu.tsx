@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   CheckSquare,
@@ -108,8 +108,8 @@ export const SLASH_OPTIONS: SlashCommandOption[] = [
     type: 'callout',
     category: 'Basic blocks',
     label: 'Callout',
-    description: 'Highlight an important takeaway',
-    keywords: ['callout', 'note', 'info', 'highlight'],
+    description: 'Stand out an important takeaway',
+    keywords: ['callout', 'note', 'info', 'highlight', 'tip'],
     icon: <MessageSquareQuote className="w-4 h-4" />,
   },
   {
@@ -186,6 +186,21 @@ export const SLASH_OPTIONS: SlashCommandOption[] = [
   },
 ];
 
+export function filterSlashOptions(query: string): SlashCommandOption[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return SLASH_OPTIONS;
+  const compact = q.replace(/[\s-]+/g, '');
+  return SLASH_OPTIONS.filter((opt) => {
+    const label = opt.label.toLowerCase();
+    return (
+      label.includes(q) ||
+      label.replace(/[\s-]+/g, '').includes(compact) ||
+      opt.description.toLowerCase().includes(q) ||
+      opt.keywords.some((k) => k.includes(q) || k.replace(/[\s-]+/g, '').includes(compact))
+    );
+  });
+}
+
 interface SlashMenuProps {
   query: string;
   onSelect: (type: BlockType) => void;
@@ -194,44 +209,36 @@ interface SlashMenuProps {
 
 export const SlashMenu: React.FC<SlashMenuProps> = ({ query, onSelect, onClose }) => {
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return SLASH_OPTIONS;
-    return SLASH_OPTIONS.filter(
-      (opt) =>
-        opt.label.toLowerCase().includes(q) ||
-        opt.description.toLowerCase().includes(q) ||
-        opt.keywords.some((k) => k.includes(q))
-    );
-  }, [query]);
+  const filtered = useMemo(() => filterSlashOptions(query), [query]);
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [filtered.length, query]);
 
   useEffect(() => {
+    itemRefs.current[selectedIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex]);
+
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (filtered.length === 0) {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          onClose();
-        }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
         return;
       }
+      if (filtered.length === 0) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSelectedIndex((prev) => (prev + 1) % filtered.length);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setSelectedIndex((prev) => (prev - 1 + filtered.length) % filtered.length);
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
         const choice = filtered[selectedIndex];
         if (choice) onSelect(choice.type);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
       }
     };
 
@@ -245,7 +252,8 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({ query, onSelect, onClose }
     <div
       role="listbox"
       aria-label="Insert block type"
-      className="absolute left-0 top-full mt-1.5 z-40 w-80 max-h-96 overflow-y-auto rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#242424] shadow-xl p-1.5"
+      onMouseDown={(e) => e.preventDefault()}
+      className="absolute left-0 top-full mt-1.5 z-40 w-80 max-w-[calc(100vw-2rem)] max-h-96 overflow-y-auto rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#242424] shadow-xl p-1.5"
     >
       {filtered.length === 0 ? (
         <div className="px-3 py-5 text-xs text-stone-500 text-center">No matching blocks</div>
@@ -264,6 +272,9 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({ query, onSelect, onClose }
                 return (
                   <button
                     key={opt.type}
+                    ref={(el) => {
+                      itemRefs.current[flatIdx] = el;
+                    }}
                     type="button"
                     role="option"
                     aria-selected={active}

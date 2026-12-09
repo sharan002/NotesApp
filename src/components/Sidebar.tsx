@@ -13,8 +13,8 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
-  LayoutTemplate,
   LogIn,
+  Lock,
   LogOut,
   MoreHorizontal,
   PanelLeftClose,
@@ -25,11 +25,13 @@ import {
   Search,
   Star,
   Trash2,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { SECRET_FOLDER_ID } from '../lib/secretFolder';
 import { exportFolderAsZip } from '../lib/folderZipIO';
 import { type FolderDoc, type PageDoc } from '../types/workspace';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -40,7 +42,6 @@ interface SidebarProps {
   isCollapsedDesktop: boolean;
   onCollapseDesktop: () => void;
   onOpenSearch: () => void;
-  onOpenTemplates: () => void;
   onOpenImport: (folderId?: string) => void;
   onOpenReminders: () => void;
 }
@@ -51,7 +52,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isCollapsedDesktop,
   onCollapseDesktop,
   onOpenSearch,
-  onOpenTemplates,
   onOpenImport,
   onOpenReminders,
 }) => {
@@ -78,6 +78,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     signInWithGoogle,
     signOutUser,
     authError,
+    secretUnlocked,
+    unlockSecret,
+    lockSecret,
   } = useWorkspace();
 
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
@@ -96,6 +99,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+
+  const [secretOpen, setSecretOpen] = useState(false);
+  const [secretPrompt, setSecretPrompt] = useState(false);
+  const [secretDraft, setSecretDraft] = useState('');
+  const [secretError, setSecretError] = useState(false);
 
   const [showTrash, setShowTrash] = useState(false);
   const [trashSelectMode, setTrashSelectMode] = useState(false);
@@ -238,7 +246,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [activePages]);
 
   const activeIdsSet = useMemo(() => new Set(activePages.map((p) => p.id)), [activePages]);
-  const folderIdsSet = useMemo(() => new Set(sortedFolders.map((f) => f.id)), [sortedFolders]);
+  const folderIdsSet = useMemo(() => {
+    const set = new Set(sortedFolders.map((f) => f.id));
+    set.add(SECRET_FOLDER_ID);
+    return set;
+  }, [sortedFolders]);
 
   // Root pages belonging to a specific folder (or '' for Private/Unfiled)
   const getRootPagesForFolder = (folderId: string): PageDoc[] => {
@@ -253,6 +265,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const privateRootPages = useMemo(() => getRootPagesForFolder(''), [activePages, folderIdsSet, activeIdsSet]);
+  const secretRootPages = useMemo(
+    () => (secretUnlocked ? getRootPagesForFolder(SECRET_FOLDER_ID) : []),
+    [secretUnlocked, activePages, folderIdsSet, activeIdsSet]
+  );
+
+  const submitSecret = () => {
+    if (unlockSecret(secretDraft)) {
+      setSecretPrompt(false);
+      setSecretDraft('');
+      setSecretError(false);
+      setSecretOpen(true);
+    } else {
+      setSecretError(true);
+      setSecretDraft('');
+    }
+  };
 
   const toggleExpand = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -490,6 +518,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <span className="truncate">Private (No folder)</span>
                       {!(page.folderId || '') && <Check className="w-3 h-3 text-blue-500" />}
                     </button>
+                    {secretUnlocked && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void movePageToFolder(page.id, SECRET_FOLDER_ID);
+                          setSecretOpen(true);
+                          setMenuPageId(null);
+                          setMoveSubmenuPageId(null);
+                        }}
+                        className="w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-stone-200/70 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200"
+                      >
+                        <span className="truncate">🔒 Secret</span>
+                        {page.folderId === SECRET_FOLDER_ID && <Check className="w-3 h-3 text-blue-500 shrink-0" />}
+                      </button>
+                    )}
                     {sortedFolders.map((f) => (
                       <button
                         key={f.id}
@@ -649,18 +692,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>Search</span>
           </span>
           <span className="hidden lg:inline text-[11px] font-mono text-stone-400">⌘K</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            onOpenTemplates();
-            onCloseMobile();
-          }}
-          className="w-full flex items-center gap-2.5 px-2.5 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-600 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/70 transition-colors cursor-pointer"
-        >
-          <LayoutTemplate className="w-4 h-4 text-stone-500" />
-          <span>Templates</span>
         </button>
 
         <button
@@ -1036,6 +1067,114 @@ export const Sidebar: React.FC<SidebarProps> = ({
               renderPageRows(privateRootPages, 0)
             )}
           </div>
+        </div>
+
+        {/* Secret (password protected) folder */}
+        <div>
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              if (secretUnlocked) setSecretOpen((v) => !v);
+              else {
+                setSecretPrompt((v) => !v);
+                setSecretError(false);
+                setSecretDraft('');
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !secretUnlocked) setSecretPrompt(true);
+            }}
+            className="group w-full flex items-center gap-1.5 px-2 min-h-[40px] lg:min-h-[32px] rounded-lg text-sm text-stone-700 dark:text-stone-200 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
+          >
+            <span className="w-5 h-5 flex items-center justify-center text-stone-400 shrink-0">
+              {secretUnlocked && secretOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+            </span>
+            {secretUnlocked ? (
+              <Unlock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <Lock className="w-4 h-4 text-stone-500 shrink-0" />
+            )}
+            <span className="flex-1 truncate font-medium">Secret</span>
+            {secretUnlocked && (
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  aria-label="New page in Secret"
+                  title="New secret page"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSecretOpen(true);
+                    void createPage({ folderId: SECRET_FOLDER_ID });
+                    onCloseMobile();
+                  }}
+                  className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Lock Secret folder"
+                  title="Lock"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    lockSecret();
+                    setSecretOpen(false);
+                  }}
+                  className="w-7 h-7 lg:w-6 lg:h-6 flex items-center justify-center rounded hover:bg-stone-300/70 dark:hover:bg-stone-700 text-stone-500"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {!secretUnlocked && secretPrompt && (
+            <form
+              className="px-2 pb-1.5 pt-0.5 flex items-center gap-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitSecret();
+              }}
+            >
+              <input
+                type="password"
+                inputMode="numeric"
+                autoFocus
+                autoComplete="off"
+                value={secretDraft}
+                placeholder={secretError ? 'Wrong password' : 'Password'}
+                aria-label="Secret folder password"
+                onChange={(e) => {
+                  setSecretDraft(e.target.value);
+                  setSecretError(false);
+                }}
+                className={`flex-1 min-w-0 px-2 py-1 rounded-md border bg-white dark:bg-[#191919] text-xs text-stone-900 dark:text-stone-100 focus:outline-none ${
+                  secretError ? 'border-red-500 placeholder:text-red-500' : 'border-blue-500'
+                }`}
+              />
+              <button
+                type="submit"
+                className="px-2 py-1 rounded-md bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 text-xs font-medium cursor-pointer"
+              >
+                Open
+              </button>
+            </form>
+          )}
+
+          {secretUnlocked && secretOpen && (
+            <div className="pl-2 space-y-0.5">
+              {secretRootPages.length === 0 ? (
+                <div className="pl-7 py-1.5 text-xs text-stone-400">Empty · click + to add a secret page</div>
+              ) : (
+                renderPageRows(secretRootPages, 1)
+              )}
+            </div>
+          )}
         </div>
 
         {/* Trash Toggle */}

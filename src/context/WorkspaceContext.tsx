@@ -38,7 +38,8 @@ import {
   scheduleNativeApkNotification,
   triggerReminderNotification,
 } from '../lib/reminderNotifier';
-import { buildStarterPages, PAGE_TEMPLATES, type PageTemplate } from '../lib/starterPages';
+import { SECRET_FOLDER_ID, SECRET_PASSWORD, SECRET_SESSION_KEY } from '../lib/secretFolder';
+import { buildStarterPages } from '../lib/starterPages';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   BLUEPRINT_LIMITS,
@@ -79,6 +80,9 @@ interface WorkspaceContextValue {
   theme: 'light' | 'dark';
   authError: string | null;
   hasLocalDraftsToImport: boolean;
+  secretUnlocked: boolean;
+  unlockSecret: (password: string) => boolean;
+  lockSecret: () => void;
   reminders: ReminderEntry[];
   dueReminderBanner: ReminderEntry | null;
   setActivePageId: (id: string) => void;
@@ -95,7 +99,6 @@ interface WorkspaceContextValue {
   createPage: (options?: {
     parentId?: string;
     folderId?: string;
-    template?: PageTemplate;
     title?: string;
     icon?: string;
     navigate?: boolean;
@@ -129,6 +132,9 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 const THEME_KEY = 'folio_theme_v1';
 const LAST_PAGE_KEY = 'folio_last_page_v1';
+const PROFILE_OK_KEY = 'folio_profile_ok_v1_';
+// Free-tier friendly: batch keystrokes into one write every few seconds.
+const SAVE_DEBOUNCE_MS = 3000;
 
 function toMillis(val: unknown): number {
   if (!val) return Date.now();
@@ -149,6 +155,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [pages, setPages] = useState<PageDoc[]>(() => loadLocalPages());
   const [folders, setFolders] = useState<FolderDoc[]>(() => loadLocalFolders());
   const [pagesLoading, setPagesLoading] = useState(true);
+  const [secretUnlocked, setSecretUnlocked] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(SECRET_SESSION_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const secretUnlockedRef = useRef(secretUnlocked);
+  secretUnlockedRef.current = secretUnlocked;
   const [activePageId, setActivePageIdState] = useState<string | null>(() => {
     try {
       return localStorage.getItem(LAST_PAGE_KEY);
@@ -178,6 +193,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const seedingUidRef = useRef<string | null>(null);
   const dirtyTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingPatchesRef = useRef<Map<string, { title?: string; blocks?: BlockItem[] }>>(new Map());
+  // Last title+blocks known to be in Firestore, per page; lets us skip no-op writes.
+  const syncedSigRef = useRef<Map<string, string>>(new Map());
   const pagesRef = useRef<PageDoc[]>(pages);
   pagesRef.current = pages;
   const foldersRef = useRef<FolderDoc[]>(folders);
@@ -204,17 +221,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, []);
 
+  const visiblePages = useMemo(
+    () =>
+      secretUnlocked ? pages : pages.filter((p) => (p.folderId || '') !== SECRET_FOLDER_ID),
+    [pages, secretUnlocked]
+  );
+
   useEffect(() => {
-    const active = pages.find((p) => p.id === activePageId && !p.isTrashed);
+    if (pagesLoading) return;
+    const active = visiblePages.find((p) => p.id === activePageId && !p.isTrashed);
     if (!active) {
-      const first = pages.find((p) => !p.isTrashed);
+      const first = visiblePages.find((p) => !p.isTrashed);
       if (first) {
         setActivePageIdState(first.id);
       } else {
         setActivePageIdState(null);
       }
     }
-  }, [pages, activePageId]);
+  }, [visiblePages, activePageId, pagesLoading]);
 
   useEffect(() => {
     getRedirectResult(auth).catch((error) => {
@@ -230,8 +254,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const ensureUserProfile = useCallback(async (u: User) => {
     const userPath = `users/${u.uid}`;
     const userRef = doc(db, 'users', u.uid);
+    const okKey = PROFILE_OK_KEY + u.uid;
+    try {
+      if (localStorage.getItem(okKey) === '1') return;
+    } catch {
+      // Ignore
+    }
     try {
       const snap = await getDoc(userRef);
+      try {
+        if (snap.exists()) localStorage.setItem(okKey, '1');
+      } catch {
+        // Ignore
+      }
       if (!snap.exists()) {
         if (seedingUidRef.current === u.uid) return;
         seedingUidRef.current = u.uid;
@@ -344,6 +379,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             nextPending.add(docSnap.id);
           }
           const d = docSnap.data();
+          if (!docSnap.metadata.hasPendingWrites) {
+            try {
+              const sp = sanitizePageFields({
+                title: String(d.title || ''),
+                blocks: Array.isArray(d.blocks) ? d.blocks : [],
+              });
+              syncedSigRef.current.set(docSnap.id, JSON.stringify([sp.title, sp.blocks]));
+            } catch {
+              syncedSigRef.current.delete(docSnap.id);
+            }
+          }
           const activePatch = pendingPatchesRef.current.get(docSnap.id);
           nextPages.push({
             id: docSnap.id,
@@ -435,8 +481,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         blocks: patch.blocks !== undefined ? patch.blocks : current.blocks,
       });
 
+      const sig = JSON.stringify([sanitized.title, sanitized.blocks]);
+      if (syncedSigRef.current.get(pageId) === sig) return;
+
       const pagePath = `users/${user.uid}/pages/${pageId}`;
       try {
+        syncedSigRef.current.set(pageId, sig);
         await updateDoc(doc(db, 'users', user.uid, 'pages', pageId), {
           title: sanitized.title,
           blocks: sanitized.blocks,
@@ -496,7 +546,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const newTimer = setTimeout(() => {
         void flushPagePatch(pageId);
-      }, 1100);
+      }, SAVE_DEBOUNCE_MS);
       dirtyTimersRef.current.set(pageId, newTimer);
     },
     [user, flushPagePatch]
@@ -739,13 +789,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (options?: {
       parentId?: string;
       folderId?: string;
-      template?: PageTemplate;
-      title?: string;
+        title?: string;
       icon?: string;
       navigate?: boolean;
     }): Promise<string> => {
       await flushPendingEdits();
-      const template = options?.template || PAGE_TEMPLATES[0];
       const newId = createSafeId('pg');
       const ownerId = user ? user.uid : 'local_draft_user';
       const maxOrder = pagesRef.current.reduce((max, p) => Math.max(max, p.order), -1);
@@ -760,15 +808,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const clean = sanitizePageFields({
         parentId: options?.parentId || '',
         folderId: inheritedFolderId,
-        title: options?.title !== undefined ? options.title : template.title,
-        icon: options?.icon !== undefined ? options.icon : template.icon,
-        cover: template.cover,
-        fontStyle: template.fontStyle,
+        title: options?.title !== undefined ? options.title : '',
+        icon: options?.icon !== undefined ? options.icon : '📄',
+        cover: '',
+        fontStyle: 'sans',
         fullWidth: false,
         isFavorite: false,
         isTrashed: false,
         order: maxOrder + 1,
-        blocks: template.blocks().length > 0 ? template.blocks() : [createEmptyBlock('paragraph', '')],
+        blocks: [createEmptyBlock('paragraph', '')],
       });
 
       const now = Date.now();
@@ -791,6 +839,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const pagePath = `users/${user.uid}/pages/${newId}`;
+      // Add the page to local state first so the "active page must exist" guard
+      // does not bounce navigation back to another page before Firestore echoes it.
+      setPages((prev) => (prev.some((p) => p.id === newId) ? prev : [...prev, newPage]));
       if (shouldNavigate) setActivePageId(newId);
       try {
         await setDoc(doc(db, 'users', user.uid, 'pages', newId), {
@@ -849,6 +900,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const pagePath = `users/${user.uid}/pages/${newId}`;
+      setPages((prev) =>
+        prev.some((p) => p.id === newId)
+          ? prev
+          : [...prev, { id: newId, ownerId, ...clean, createdAtMs: now, updatedAtMs: now }]
+      );
       setActivePageId(newId);
       try {
         await setDoc(doc(db, 'users', user.uid, 'pages', newId), {
@@ -1035,6 +1091,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const now = Date.now();
       for (const page of pagesRef.current) {
         if (page.isTrashed) continue;
+        if ((page.folderId || '') === SECRET_FOLDER_ID && !secretUnlockedRef.current) continue;
         let pageChanged = false;
         let firedEntry: ReminderEntry | null = null;
 
@@ -1288,9 +1345,29 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setHasLocalDraftsToImport(false);
   }, []);
 
+  const unlockSecret = useCallback((password: string): boolean => {
+    if (password !== SECRET_PASSWORD) return false;
+    setSecretUnlocked(true);
+    try {
+      sessionStorage.setItem(SECRET_SESSION_KEY, '1');
+    } catch {
+      // Ignore
+    }
+    return true;
+  }, []);
+
+  const lockSecret = useCallback(() => {
+    setSecretUnlocked(false);
+    try {
+      sessionStorage.removeItem(SECRET_SESSION_KEY);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
   const reminders: ReminderEntry[] = useMemo(() => {
     const out: ReminderEntry[] = [];
-    for (const page of pages) {
+    for (const page of visiblePages) {
       if (page.isTrashed) continue;
       for (const b of page.blocks) {
         if (typeof b.reminderAt === 'number' && b.reminderAt > 0) {
@@ -1308,7 +1385,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
     return out.sort((a, b) => a.reminderAt - b.reminderAt);
-  }, [pages]);
+  }, [visiblePages]);
 
   const syncStatus: SyncStatus = useMemo(() => {
     if (!user) return 'local-only';
@@ -1324,8 +1401,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [user, isOnline, hasPendingWrites]);
 
   const activePage = useMemo(
-    () => pages.find((p) => p.id === activePageId) || null,
-    [pages, activePageId]
+    () => visiblePages.find((p) => p.id === activePageId) || null,
+    [visiblePages, activePageId]
   );
 
   const value: WorkspaceContextValue = {
@@ -1336,13 +1413,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     syncStatus,
     pendingCount: pendingDocIds.size,
     pagesLoading,
-    pages,
+    pages: visiblePages,
     folders,
     activePageId,
     activePage,
     theme,
     authError,
     hasLocalDraftsToImport,
+    secretUnlocked,
+    unlockSecret,
+    lockSecret,
     reminders,
     dueReminderBanner,
     setActivePageId,

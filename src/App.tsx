@@ -8,7 +8,6 @@ import { EmptyWorkspaceState, PageView } from './components/PageView';
 import { RemindersModal } from './components/RemindersModal';
 import { SearchModal } from './components/SearchModal';
 import { Sidebar } from './components/Sidebar';
-import { TemplatesModal } from './components/TemplatesModal';
 import { TopBar } from './components/TopBar';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
 
@@ -33,7 +32,6 @@ const WorkspaceShell: React.FC = () => {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importFolderId, setImportFolderId] = useState('');
   const [remindersOpen, setRemindersOpen] = useState(false);
@@ -46,7 +44,6 @@ const WorkspaceShell: React.FC = () => {
   const overlays = [
     { open: importOpen, close: () => setImportOpen(false) },
     { open: remindersOpen, close: () => setRemindersOpen(false) },
-    { open: templatesOpen, close: () => setTemplatesOpen(false) },
     { open: searchOpen, close: () => setSearchOpen(false) },
     { open: mobileSidebarOpen, close: () => setMobileSidebarOpen(false) },
   ];
@@ -145,7 +142,6 @@ const WorkspaceShell: React.FC = () => {
         isCollapsedDesktop={desktopSidebarCollapsed}
         onCollapseDesktop={() => setDesktopSidebarCollapsed(true)}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenTemplates={() => setTemplatesOpen(true)}
         onOpenImport={(folderId) => {
           setImportFolderId(folderId || '');
           setImportOpen(true);
@@ -272,12 +268,10 @@ const WorkspaceShell: React.FC = () => {
       <MobileBottomBar
         onOpenPages={() => setMobileSidebarOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenTemplates={() => setTemplatesOpen(true)}
       />
 
       <OfflineIndicator />
       <SearchModal isOpen={searchOpen} onClose={() => setSearchOpen(false)} />
-      <TemplatesModal isOpen={templatesOpen} onClose={() => setTemplatesOpen(false)} />
       <ImportNotesModal
         isOpen={importOpen}
         initialFolderId={importFolderId}

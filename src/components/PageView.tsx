@@ -10,6 +10,7 @@ import { useWorkspace } from '../context/WorkspaceContext';
 import { COVER_PRESETS, PAGE_ICONS } from '../lib/starterPages';
 import { BLUEPRINT_LIMITS, type PageDoc } from '../types/workspace';
 import { BlockEditor } from './BlockEditor';
+import { pageToText } from '../lib/plainText';
 import { AtMenu } from './AtMenu';
 
 interface PageViewProps {
@@ -51,6 +52,11 @@ export const PageView: React.FC<PageViewProps> = ({ page }) => {
         .sort((a, b) => a.order - b.order),
     [pages, page.id]
   );
+
+  const wordCount = useMemo(() => {
+    const t = pageToText(page.blocks).trim();
+    return t ? t.split(/\s+/).length : 0;
+  }, [page.blocks]);
 
   const fontClass =
     page.fontStyle === 'serif'
@@ -339,7 +345,7 @@ export const PageView: React.FC<PageViewProps> = ({ page }) => {
           <span aria-hidden="true">·</span>
           <span>Edited {updatedLabel}</span>
           <span aria-hidden="true">·</span>
-          <span>{page.blocks.length} {page.blocks.length === 1 ? 'block' : 'blocks'}</span>
+          <span>{wordCount} {wordCount === 1 ? 'word' : 'words'}</span>
           <span aria-hidden="true">·</span>
           <span>{syncText}</span>
         </div>

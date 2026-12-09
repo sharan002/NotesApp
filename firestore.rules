@@ -106,7 +106,7 @@ service cloud.firestore {
           'todo', 'toggle', 'quote', 'callout', 'code', 'divider',
           'page', 'image', 'audio', 'pdf', 'bookmark', 'table', 'toc'
         ]
-        && b.content is string && b.content.size() <= 10000
+        && b.content is string && b.content.size() <= 50000
         && b.checked is bool
         && b.indent is number && b.indent >= 0 && b.indent <= 4
         && b.language is string && b.language.size() <= 32
